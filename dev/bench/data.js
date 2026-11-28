@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795879038959,
+  "lastUpdate": 1795883577187,
   "repoUrl": "https://github.com/vtxos/runtime",
   "entries": {
     "Benchmark": [
@@ -617,6 +617,48 @@ window.BENCHMARK_DATA = {
             "name": "guest/dispatch/committing",
             "value": 653895,
             "range": "± 55211",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "joshuaaruokhaitech@gmail.com",
+            "name": "Aruokhai Joshua",
+            "username": "aruokhai"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "b4680010822f57be8f1bbc4b354b05fc400c1662",
+          "message": "Merge pull request #16 from vtxos/fix/key-can-be-re-enabled\n\nkeys: the account may re-enable a key whose deletion it cancelled",
+          "timestamp": "2026-11-28T18:26:41+02:00",
+          "tree_id": "ddb4b34fc893c89ca8a17b72645a31d67100ed71",
+          "url": "https://github.com/vtxos/runtime/commit/b4680010822f57be8f1bbc4b354b05fc400c1662"
+        },
+        "date": 1795883576504,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "guest/instantiate",
+            "value": 20454,
+            "range": "± 1427",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "guest/dispatch/trivial",
+            "value": 137205,
+            "range": "± 6746",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "guest/dispatch/committing",
+            "value": 660752,
+            "range": "± 55024",
             "unit": "ns/iter"
           }
         ]
