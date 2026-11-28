@@ -23,7 +23,9 @@
 //!   KMS. A multi-region key has replicas, each with a policy of its own.
 //! - **A policy that grants nothing it does not need.** Reading the key, listing
 //!   its grants, and deleting it — on purpose: deletion destroys the secret, it
-//!   cannot reveal it, and a deployment must be able to end. `Decrypt` and
+//!   cannot reveal it, and a deployment must be able to end. Undoing a deletion
+//!   in its waiting period: KMS leaves a key whose deletion is cancelled
+//!   disabled, so cancelling takes `EnableKey` as well. `Decrypt` and
 //!   `GenerateDataKey` only to this enclave's role, on its PCR0 and PCR16. The
 //!   image is reproducible, so anyone can run it, measurements and all, in an
 //!   account of their own; the role is what keeps the secret to this
@@ -64,6 +66,7 @@ const UNCONDITIONED: &[&str] = &[
     "kms:listresourcetags",
     "kms:schedulekeydeletion",
     "kms:cancelkeydeletion",
+    "kms:enablekey",
 ];
 
 /// Actions that release the secret: only to this enclave's role, on its measurements.
@@ -73,8 +76,9 @@ const PCR0: &str = "kms:RecipientAttestation:PCR0";
 const PCR16: &str = "kms:RecipientAttestation:PCR16";
 const PRINCIPAL: &str = "aws:PrincipalArn";
 
-/// The policy a release's key is created with: the account may read and delete it, and the
-/// enclave's `role` may read it and, on these measurements, use it. Nobody may change it.
+/// The policy a release's key is created with: the account may read it, delete it and undo a
+/// deletion in its waiting period (cancel, then enable: KMS leaves a cancelled key disabled), and
+/// the enclave's `role` may read it and, on these measurements, use it. Nobody may change it.
 ///
 /// The role is a condition on `"*"` rather than the principal itself: KMS stores a named role as
 /// its internal id, so a role deleted and made again under the same name would lose its key.
@@ -91,7 +95,7 @@ pub fn release_policy(role: &str, pcr0: &[u8; 48], pcr16: &[u8; 48]) -> String {
                 "Action": [
                     "kms:DescribeKey", "kms:GetKeyPolicy", "kms:GetKeyRotationStatus",
                     "kms:ListGrants", "kms:ListKeyPolicies", "kms:ListResourceTags",
-                    "kms:ScheduleKeyDeletion", "kms:CancelKeyDeletion"
+                    "kms:ScheduleKeyDeletion", "kms:CancelKeyDeletion", "kms:EnableKey"
                 ],
                 "Resource": "*"
             },
