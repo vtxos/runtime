@@ -348,10 +348,13 @@ impl Registry {
             return Ok(*known);
         }
         let revoked = self.read(&self.revoked_key(&tenant)).await?.is_some();
-        self.revoked
-            .lock()
-            .expect("registry poisoned")
-            .insert(tenant, revoked);
+        let mut known = self.revoked.lock().expect("registry poisoned");
+        // One entry per tenant that signed in this boot; bounded like the
+        // unknown-tenant cache, since sign-in is open to any registered key.
+        if known.len() >= MAX_ABSENT {
+            known.clear();
+        }
+        known.insert(tenant, revoked);
         Ok(revoked)
     }
 

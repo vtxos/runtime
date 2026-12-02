@@ -84,13 +84,16 @@ impl KeyPackage {
 
     /// Apply taproot tweak (BIP-341).
     pub fn tweak(&self, merkle_root: Option<&[u8]>) -> Self {
-        let kp = self.into_even_y();
+        let mut kp = self.into_even_y();
         let t = compute_tweak(&kp.verifying_key.point, merkle_root);
         let t_g = point::base_mul(&t);
+        let secret_share = kp.secret_share + t;
+        // The even-Y copy's share is a secret this function made and is done with.
+        k256::elliptic_curve::zeroize::Zeroize::zeroize(&mut kp.secret_share);
 
         Self {
             identifier: kp.identifier,
-            secret_share: kp.secret_share + t,
+            secret_share,
             verifying_share: point::point_add(&kp.verifying_share, &t_g),
             verifying_key: VerifyingKey::new(point::point_add(
                 &kp.verifying_key.point,
