@@ -457,6 +457,25 @@ impl TaskTable for DynamoTable {
         self.put(run_item(run), expected).await
     }
 
+    async fn recent_runs(
+        &self,
+        tenant: [u8; 16],
+        id: &str,
+        generation: [u8; 16],
+        limit: usize,
+    ) -> Result<Vec<RunRecord>> {
+        self.query(
+            tenant,
+            run_prefix(id, generation),
+            true,
+            Some(i32::try_from(limit).unwrap_or(i32::MAX)),
+        )
+        .await?
+        .iter()
+        .map(run_record)
+        .collect()
+    }
+
     async fn waiting_runs(&self, tenant: [u8; 16]) -> Result<Vec<RunRecord>> {
         Ok(self
             .query(tenant, "RUN#".into(), false, None)

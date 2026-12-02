@@ -495,6 +495,129 @@ async fn a_task_due_before_its_owner_signs_in_waits_for_them() {
     assert!(aws.table.waiting_runs([1; 16]).await.unwrap().is_empty());
 }
 
+/// The parent can put anything on the queue. A delivery that names no live task of its
+/// generation is not kept: nothing it writes grows the table.
+#[tokio::test]
+async fn a_message_for_no_live_task_is_not_parked() {
+    let Setup { q, aws, .. } = setup(Default::default()).await;
+    add(&q, 1, "job", 0).await;
+    let task = aws_task(&aws, [1; 16], "job").await;
+    let message = |id: &str, generation: [u8; 16]| Message {
+        tenant: [1; 16],
+        id: id.into(),
+        generation,
+        scheduled: 1_000,
+    };
+    // No such task; a task of another generation; a task that is finished.
+    q.park(&message("ghost", task.generation), "x")
+        .await
+        .unwrap();
+    q.park(&message("job", [9; 16]), "x").await.unwrap();
+    aws.table
+        .tamper([1; 16], "job", |t| t.state = TaskState::Cancelled);
+    q.park(&message("job", task.generation), "x").await.unwrap();
+    assert!(aws.table.waiting_runs([1; 16]).await.unwrap().is_empty());
+}
+
+/// One waiting row per task, the latest occurrence: two occurrences parked at once, in either
+/// order, leave the later one standing and the earlier folded into it.
+#[tokio::test]
+async fn parking_keeps_one_waiting_row_per_task() {
+    let Setup { q, aws, .. } = setup(Default::default()).await;
+    add(&q, 1, "job", 0).await;
+    let generation = aws_task(&aws, [1; 16], "job").await.generation;
+    let message = |scheduled: u64| Message {
+        tenant: [1; 16],
+        id: "job".into(),
+        generation,
+        scheduled,
+    };
+    let (earlier, later) = (message(1_000), message(2_000));
+    let (first, second) = tokio::join!(q.park(&earlier, "a"), q.park(&later, "b"));
+    first.unwrap();
+    second.unwrap();
+    let waiting = aws.table.waiting_runs([1; 16]).await.unwrap();
+    assert_eq!(waiting.len(), 1, "{waiting:?}");
+    assert_eq!(waiting[0].occurrence, 2_000);
+    let folded = aws
+        .table
+        .run([1; 16], "job", generation, 1_000)
+        .await
+        .unwrap()
+        .expect("the earlier occurrence is on record");
+    assert_eq!(folded.state, RunState::Skipped);
+    // A late arrival of an even earlier occurrence is folded as soon as it is parked.
+    q.park(&message(500), "c").await.unwrap();
+    let waiting = aws.table.waiting_runs([1; 16]).await.unwrap();
+    assert_eq!(waiting.len(), 1);
+    assert_eq!(waiting[0].occurrence, 2_000);
+}
+
+/// An occurrence older than the task's newest few rows is folded all the same: a park folds its
+/// own row, whether or not the sweep's window showed it.
+#[tokio::test]
+async fn a_park_folds_its_own_row_below_the_sweep_window() {
+    let Setup { q, aws, .. } = setup(Default::default()).await;
+    add(&q, 1, "job", 0).await;
+    let generation = aws_task(&aws, [1; 16], "job").await.generation;
+    let message = |scheduled: u64| Message {
+        tenant: [1; 16],
+        id: "job".into(),
+        generation,
+        scheduled,
+    };
+    for n in 100..100 + PARK_SWEEP as u64 + 2 {
+        q.park(&message(n * 1_000), "x").await.unwrap();
+    }
+    q.park(&message(1_000), "old").await.unwrap();
+    let waiting = aws.table.waiting_runs([1; 16]).await.unwrap();
+    assert_eq!(waiting.len(), 1, "{waiting:?}");
+    assert_eq!(waiting[0].occurrence, (100 + PARK_SWEEP as u64 + 1) * 1_000);
+    let old = aws
+        .table
+        .run([1; 16], "job", generation, 1_000)
+        .await
+        .unwrap()
+        .expect("the old occurrence is on record");
+    assert_eq!(old.state, RunState::Skipped);
+}
+
+/// A park that failed after its write is redelivered; finding its row, it still sweeps.
+#[tokio::test]
+async fn a_redelivered_park_still_sweeps() {
+    let Setup { q, aws, .. } = setup(Default::default()).await;
+    add(&q, 1, "job", 0).await;
+    let generation = aws_task(&aws, [1; 16], "job").await.generation;
+    let message = |scheduled: u64| Message {
+        tenant: [1; 16],
+        id: "job".into(),
+        generation,
+        scheduled,
+    };
+    q.park(&message(1_000), "a").await.unwrap();
+    // What a park of a later occurrence leaves when it ends between its write and its sweep.
+    let later = RunRecord {
+        tenant: [1; 16],
+        id: "job".into(),
+        generation,
+        occurrence: 2_000,
+        state: RunState::WaitingForOwner,
+        attempts: 0,
+        lease_until: 0,
+        result: Vec::new(),
+        error: None,
+        message: "b".into(),
+        updated_at: 0,
+        version: 1,
+    };
+    assert!(aws.table.put_run(&later, None).await.unwrap());
+    // The earlier one again: its row exists, and the sweep it owes folds it.
+    q.park(&message(1_000), "a").await.unwrap();
+    let waiting = aws.table.waiting_runs([1; 16]).await.unwrap();
+    assert_eq!(waiting.len(), 1, "{waiting:?}");
+    assert_eq!(waiting[0].occurrence, 2_000);
+}
+
 #[tokio::test]
 async fn the_reconciler_finishes_half_done_work_and_restores_a_missing_schedule() {
     let Setup { q, aws, clock } = setup(Default::default()).await;
