@@ -35,6 +35,8 @@ jobs:
       - uses: ./.github/actions/rust
         with:
           shared-key: host
+      # For the dependency audit in ci-check.sh (deny.toml).
+      - uses: taiki-e/install-action@cargo-deny
       - run: scripts/ci-check.sh
 
   bench:

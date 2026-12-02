@@ -1,0 +1,69 @@
+# A `runtime-v*` tag is a release of the runtime: this builds the production
+# binary and its image, builds them AGAIN with `--rebuild` so a difference fails
+# the run, and publishes the image's measurements as a reference.
+#
+# What the reference is, and is not. `packages.eif` is the production binary
+# under the e2e's deployment settings (flake.nix, `runtimeImageFor
+# e2eDeployment`). Its PCR0 is a measurement anyone can reproduce from this tag,
+# which is the point; it is NOT a deployed Vault's PCR0. A deployment bakes its
+# own deployment.nix in through `lib.mkEif` (wave-space/infra, vault/), and its
+# `verify-release.sh` compares that build against the same infra tag.
+#
+# `nix build --rebuild` rebuilds one derivation and takes its inputs from the
+# store, so the image alone would prove only that assembling it is
+# deterministic. The runtime binary and the kernel are rebuilt too: those carry
+# the code.
+name: Runtime release
+
+on:
+  push:
+    tags: ['runtime-v*']
+
+permissions:
+  contents: write
+
+jobs:
+  release:
+    name: build twice, publish the measurements
+    runs-on: ubuntu-24.04
+    timeout-minutes: 240
+    steps:
+      - uses: actions/checkout@v4
+      - uses: DeterminateSystems/nix-installer-action@main
+      # The same plain-directory binary cache the e2e keeps: the kernel with
+      # ZFS and the runtime's dependencies, from an earlier run. Only an exact
+      # match of the restored paths is reused by Nix; the rebuilds below take
+      # nothing from it, by their nature.
+      - uses: actions/cache/restore@v4
+        with:
+          path: ~/ci-cache/nix
+          key: e2e-nix-${{ hashFiles('flake.lock', 'flake.nix', 'nix/**', 'Cargo.lock') }}
+          restore-keys: e2e-nix-
+      - name: Point Nix at it
+        run: |
+          mkdir -p ~/ci-cache/nix
+          [ -f ~/ci-cache/nix/nix-cache-info ] || printf 'StoreDir: /nix/store\n' > ~/ci-cache/nix/nix-cache-info
+          echo "NIX_CONFIG=extra-substituters = file://$HOME/ci-cache/nix?trusted=1" >> "$GITHUB_ENV"
+      - name: Build
+        run: |
+          nix build .#enclave-runtime --out-link result-runtime -L
+          nix build .#kernel-zfs --out-link result-kernel -L
+          nix build .#eif --out-link result-eif -L
+          jq -r '"PCR0 \(.PCR0)"' result-eif/pcr.json
+      # Each derivation built a second time from its inputs; Nix compares the
+      # outputs byte for byte and fails on any difference.
+      - name: Build again, and compare
+        run: |
+          nix build .#enclave-runtime --rebuild -L
+          nix build .#kernel-zfs --rebuild -L
+          nix build .#eif --rebuild -L
+      - name: Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cp result-eif/pcr.json .
+          sha256sum pcr.json result-eif/*.eif > SHA256SUMS
+          gh release create "$GITHUB_REF_NAME" -R "$GITHUB_REPOSITORY" --verify-tag \
+            --title "$GITHUB_REF_NAME" \
+            --notes "Reference measurements of the e2e-configured image (packages.eif), built twice: PCR0 $(jq -r .PCR0 pcr.json). Not a deployed Vault's PCR0: a deployment bakes its own deployment.nix in (wave-space/infra, vault/verify-release.sh)." \
+            pcr.json SHA256SUMS

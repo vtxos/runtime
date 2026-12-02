@@ -20,13 +20,21 @@ cargo fmt "${RUNTIME[@]}" -- --check
 say "clippy"
 cargo clippy "${RUNTIME[@]}" --all-targets --no-deps -- -D warnings
 
+# Known advisories, licences and sources of every dependency (deny.toml). The
+# one step here that reaches the network: the advisory database.
+say "dependency audit"
+command -v cargo-deny >/dev/null || fail "cargo-deny is not installed (cargo install cargo-deny)"
+cargo deny check advisories licenses sources
+
 say "unit tests"
 cargo test "${RUNTIME[@]}" --lib
 # The runtime's settings are parsed in the binary, whose tests `--lib` skips.
 cargo test -p enclave-runtime --bin enclave-runtime
-# What the runtime and the client share: the attestation a client checks, and
-# the threshold maths both halves of a key sign with.
+# What the runtime and the client share: the attestation a client checks, the
+# sign-in protocol's messages and wire, and the threshold maths both halves of
+# a key sign with.
 cargo test -p enclave-client
+cargo test -p enclave-auth
 cargo test -p threshold --features std,ecdh
 
 # Integration suites run only where they are named, and this one ran nowhere

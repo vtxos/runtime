@@ -1,0 +1,51 @@
+# cargo-deny, run by scripts/ci-check.sh: known advisories, licences and where
+# dependencies come from, for the root workspace. The example guests and the
+# React Native client (clients/react-native/rust) have their own lock files and
+# are not covered here.
+
+[graph]
+all-features = false
+
+[advisories]
+version = 2
+yanked = "deny"
+# An advisory accepted knowingly goes here, with its id and the reason, never silently.
+ignore = []
+
+[licenses]
+version = 2
+# Permissive licences only. Anything else fails the gate and is decided on,
+# never waved through: add it here with a comment, or replace the crate.
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Zlib",
+  "0BSD",
+  "BSL-1.0",
+  "CC0-1.0",
+  "MPL-2.0",
+  "Unicode-3.0",
+  "Unicode-DFS-2016",
+  "OpenSSL",
+  "CDLA-Permissive-2.0",
+]
+confidence-threshold = 0.8
+
+# aws-lc-sys carries OpenSSL-licensed code it declares as ISC AND (Apache-2.0 OR ISC);
+# its licence text is where the detector needs help.
+[[licenses.clarify]]
+crate = "aws-lc-sys"
+expression = "ISC AND (Apache-2.0 OR ISC) AND OpenSSL"
+license-files = [{ path = "LICENSE", hash = 0x001c7e6c }]
+
+[bans]
+multiple-versions = "allow"
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"
