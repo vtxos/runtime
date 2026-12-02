@@ -74,7 +74,7 @@ impl Registering {
         certificate: &[u8; 32],
         rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<(RegisterVerifyRequest, PendingRegistration), String> {
-        let id = decode_b64::<16>(&options.registration_id)?;
+        let ticket = decode_ticket(&options.registration_id)?;
         let runtime = Round1Package::from_json(&options.dkg.round1_package)
             .map_err(|e| format!("the runtime's round one: {e}"))?;
         let dealt = Round2Package::from_json(&options.dkg.round2_package)
@@ -83,7 +83,7 @@ impl Registering {
         let client = Client::from_public(key, &public)?;
 
         let message = approval::register(
-            &id,
+            &ticket,
             &client.group_key(),
             &client.key.identifier.serialize(),
             certificate,
@@ -91,8 +91,9 @@ impl Registering {
         let signature = client.sign(&message);
         let (session, partial) = client.partial(&message, rng)?;
         let body = RegisterVerifyRequest {
-            registration_id: b64(&id),
+            registration_id: options.registration_id.clone(),
             dkg: WalletDeal {
+                round1_package: self.package.to_json(),
                 round2_package: to_runtime.to_json(),
             },
             signature: hex::encode(signature),
@@ -259,20 +260,25 @@ impl Client {
         certificate: &[u8; 32],
         rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<(RequestVerifyRequest, SignIn), String> {
-        let challenge_id = decode_b64::<16>(&options.challenge_id)?;
+        let ticket = decode_ticket(&options.challenge_id)?;
+        // As the runtime records the challenge's interaction: the method in upper case.
+        let method = method.to_ascii_uppercase();
         let message = approval::request(&approval::Request {
-            challenge_id: &challenge_id,
+            challenge_id: &ticket,
             group_key: &self.group_key(),
             wallet: &self.key.identifier.serialize(),
             certificate,
-            // As the runtime records the challenge's interaction: the method in upper case.
-            method: &method.to_ascii_uppercase(),
+            method: &method,
             path,
             query,
         });
         let (session, partial) = self.partial(&message, rng)?;
         let body = RequestVerifyRequest {
-            challenge_id: b64(&challenge_id),
+            challenge_id: options.challenge_id.clone(),
+            group_key: hex::encode(self.group_key()),
+            method,
+            path: path.to_string(),
+            query: query.map(str::to_string),
             signature: hex::encode(self.sign(&message)),
             ecdh: WirePartial::encode(&partial),
         };
@@ -351,14 +357,14 @@ impl SignIn {
     }
 }
 
-fn b64(bytes: &[u8]) -> String {
-    base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes)
-}
+/// A ticket as the runtime issues it: 56 bytes of base64url. Signed whole, decoded; sent back
+/// as received.
+pub const TICKET_LEN: usize = 56;
 
-fn decode_b64<const N: usize>(text: &str) -> Result<[u8; N], String> {
+fn decode_ticket(text: &str) -> Result<[u8; TICKET_LEN], String> {
     base64::engine::general_purpose::URL_SAFE_NO_PAD
         .decode(text)
         .ok()
-        .and_then(|b| <[u8; N]>::try_from(b).ok())
-        .ok_or_else(|| format!("not {N} bytes of base64url"))
+        .and_then(|b| <[u8; TICKET_LEN]>::try_from(b).ok())
+        .ok_or_else(|| format!("not a ticket: {TICKET_LEN} bytes of base64url"))
 }

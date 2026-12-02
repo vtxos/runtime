@@ -7,6 +7,8 @@ use http_body_util::BodyExt;
 use serde_json::Value;
 
 const MASTER: [u8; 32] = [7; 32];
+/// This boot's ticket key.
+const TICKET_KEY: [u8; 32] = [0x42; 32];
 /// The certificate this test enclave "served".
 const CERTIFICATE: [u8; 32] = [0xce; 32];
 
@@ -28,6 +30,37 @@ async fn boot(disk: &Disk, roots: Arc<dyn Backend>) -> (AuthEndpoints, Arc<Zfs>)
         fs.clone(),
         entropy,
         ChallengeStore::new(
+            &TICKET_KEY,
+            crate::auth::challenge::DEFAULT_TTL,
+            crate::auth::challenge::DEFAULT_CAPACITY,
+        ),
+    );
+    (endpoints, fs)
+}
+
+/// A boot with its own ticket key: what a restart draws afresh.
+async fn boot_with_key(
+    disk: &Disk,
+    roots: Arc<dyn Backend>,
+    ticket_key: [u8; 32],
+) -> (AuthEndpoints, Arc<Zfs>) {
+    let fs = Zfs::scratch_on(disk, roots).await;
+    let keys = Arc::new(Keys::new(
+        fs.registry().clone(),
+        Arc::new(OperatorMaster::fixed(MASTER)),
+    ));
+    let gate = Arc::new(Gate::new(crate::auth::TokenStore::new(
+        crate::auth::DEFAULT_TOKEN_TTL,
+        crate::auth::DEFAULT_TOKEN_CAPACITY,
+    )));
+    let entropy: Arc<dyn nitro_nsm::Nsm> = Arc::new(nitro_nsm::fake::FakeNsm::new());
+    let endpoints = AuthEndpoints::new(
+        gate,
+        keys,
+        fs.clone(),
+        entropy,
+        ChallengeStore::new(
+            &ticket_key,
             crate::auth::challenge::DEFAULT_TTL,
             crate::auth::challenge::DEFAULT_CAPACITY,
         ),
@@ -372,7 +405,7 @@ async fn refused_sign_ins_are_indistinguishable() {
         ),
         (
             "a challenge that was never issued",
-            Box::new(|b| b["challenge_id"] = Value::String("A".repeat(22))),
+            Box::new(|b| b["challenge_id"] = Value::String("A".repeat(75))),
         ),
         (
             "a partial with a broken proof",
@@ -467,9 +500,11 @@ async fn a_challenge_is_good_once() {
     assert_eq!((first, again), (200, 401));
 }
 
-/// A challenge answered badly is gone all the same: no second attempt at it.
+/// A challenge answered badly is not spent: the runtime kept nothing to spend, and a bad answer
+/// learns nothing. The good answer that follows is the one that spends it, and a replay then
+/// finds it used.
 #[tokio::test]
-async fn a_challenge_answered_badly_is_spent() {
+async fn a_ticket_outlives_a_bad_answer_and_dies_with_a_good_one() {
     let (endpoints, _) = fresh().await;
     let (client, _) = register(&endpoints).await;
     let options = challenge(&endpoints, &client).await;
@@ -480,7 +515,72 @@ async fn a_challenge_answered_badly_is_spent() {
     bad["signature"] = Value::String("00".repeat(64));
     let (first, _, _) = post(&endpoints, "/auth/request/verify", &bad).await;
     let (second, _, _) = post(&endpoints, "/auth/request/verify", &good).await;
-    assert_eq!((first, second), (401, 401));
+    let (third, _, _) = post(&endpoints, "/auth/request/verify", &good).await;
+    assert_eq!((first, second, third), (401, 200, 401));
+}
+
+/// Issuing keeps nothing: a flood of options calls leaves the store as empty as it found it, and
+/// a sign-in after it is answered.
+#[tokio::test]
+async fn request_options_keeps_nothing() {
+    let (endpoints, _) = fresh().await;
+    let (client, _) = register(&endpoints).await;
+    // The registration spent its own ticket; nothing else is held.
+    let before = endpoints.challenges.outstanding();
+    assert_eq!(before, 1);
+    for _ in 0..200 {
+        challenge(&endpoints, &client).await;
+    }
+    assert_eq!(endpoints.challenges.outstanding(), before);
+    let (status, answer, _, _) = sign_in_with(&endpoints, &client, |_| {}).await;
+    assert_eq!(status, 200, "{answer}");
+    assert_eq!(
+        endpoints.challenges.outstanding(),
+        before + 1,
+        "one spent ticket, until it expires"
+    );
+}
+
+/// A ticket is this boot's: answered to another boot, with another key, it is refused like any
+/// stranger's, and the client simply asks that boot for its own.
+#[tokio::test]
+async fn a_ticket_from_another_boot_is_refused() {
+    let disk = Disk::scratch().unwrap();
+    let roots: Arc<dyn Backend> = Arc::new(crate::store::backend::memory::MemoryBackend::new());
+    let (first, _) = boot(&disk, roots.clone()).await;
+    let (client, _) = register(&first).await;
+    let options = challenge(&first, &client).await;
+    let (body, _) = client
+        .verify_body(&options, "POST", "/sign", None, &CERTIFICATE)
+        .unwrap();
+    drop(first);
+
+    let (second, _) = boot_with_key(&disk, roots, [0x43; 32]).await;
+    let (status, _, attested) = post(&second, "/auth/request/verify", &body).await;
+    assert_eq!(status, 401);
+    assert!(!attested);
+    let (status, answer, _, _) = sign_in_with(&second, &client, |_| {}).await;
+    assert_eq!(status, 200, "{answer}");
+}
+
+/// A registration ticket is for the package it was issued on: another package with the same
+/// ticket is refused before anything is derived.
+#[tokio::test]
+async fn a_registration_is_bound_to_its_package() {
+    let (endpoints, _) = fresh().await;
+    let registering = Registering::new();
+    let (_, options, _) = post(
+        &endpoints,
+        "/auth/register/options",
+        &registering.options_body(),
+    )
+    .await;
+    let (mut body, _) = registering.verify_body(&options, &CERTIFICATE).unwrap();
+    let other = Registering::new();
+    body["dkg"]["round1_package"] = other.options_body()["dkg"]["round1_package"].clone();
+    let (status, _, attested) = post(&endpoints, "/auth/register/verify", &body).await;
+    assert_eq!(status, 403);
+    assert!(!attested);
 }
 
 #[tokio::test]

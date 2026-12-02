@@ -11,8 +11,10 @@
 //!   request:  "request",  challenge_id, X, id_w, certificate, method, path, query
 //! ```
 //!
-//! Both ids are single use and issued by the runtime, so each approval is good once: the
-//! registration or challenge it names is consumed whether or not it verifies.
+//! Both ids are tickets the runtime issued (a nonce, an expiry and a MAC under the runtime's
+//! per-boot key, 56 bytes), signed whole as received. Each is spent once an approval naming it
+//! verifies, so a captured approval cannot be replayed; one that fails leaves the ticket for a
+//! better answer within its lifetime.
 //!
 //! - `X` is the group key, compressed (33 bytes).
 //! - `id_w` is the wallet's FROST identifier (32 bytes).
@@ -35,7 +37,8 @@ pub const NO_CERTIFICATE: [u8; 32] = [0; 32];
 /// One sign-in, as the client signs it.
 #[derive(Debug, Clone, Copy)]
 pub struct Request<'a> {
-    pub challenge_id: &'a [u8; 16],
+    /// The ticket `request/options` answered with, decoded, whole.
+    pub challenge_id: &'a [u8],
     pub group_key: &'a [u8; 33],
     pub wallet: &'a [u8; 32],
     pub certificate: &'a [u8; 32],
@@ -63,9 +66,10 @@ pub fn request(r: &Request<'_>) -> [u8; 32] {
 }
 
 /// The message `register/verify` signs, and its ECDH partial's transcript. `registration_id` is
-/// single use and was issued by the runtime, so it needs no timestamp or nonce.
+/// the ticket `register/options` answered with, decoded, whole: it carries the runtime's nonce
+/// and expiry, so the message needs neither.
 pub fn register(
-    registration_id: &[u8; 16],
+    registration_id: &[u8],
     group_key: &[u8; 33],
     wallet: &[u8; 32],
     certificate: &[u8; 32],
@@ -87,9 +91,13 @@ fn message(fields: &[&[u8]]) -> [u8; 32] {
 mod tests {
     use super::*;
 
+    /// Tickets are 56 bytes on the wire; the vectors use a constant one.
+    const CHALLENGE: [u8; 56] = [9; 56];
+    const REGISTRATION: [u8; 56] = [7; 56];
+
     fn sign_in<'a>(query: Option<&'a str>) -> Request<'a> {
         Request {
-            challenge_id: &[9; 16],
+            challenge_id: &CHALLENGE,
             group_key: &[2; 33],
             wallet: &[1; 32],
             certificate: &NO_CERTIFICATE,
@@ -105,13 +113,13 @@ mod tests {
     fn the_messages_are_pinned() {
         assert_eq!(hex::encode(request(&sign_in(None))), REQUEST);
         assert_eq!(
-            hex::encode(register(&[7; 16], &[2; 33], &[1; 32], &NO_CERTIFICATE)),
+            hex::encode(register(&REGISTRATION, &[2; 33], &[1; 32], &NO_CERTIFICATE)),
             REGISTER
         );
     }
 
-    const REQUEST: &str = "8478b9e19a9acda3141924f43138ad7e96d6250eadffc5b8067d9b0957a846d4";
-    const REGISTER: &str = "8df647a0fa17dbe593f73e94b149eb02d11b896c7e68c53c9e5458a6dd1a6325";
+    const REQUEST: &str = "8b72076c84cba666f06bef893928b2fa36b1a1a2b2934404e2e10e9d1ddffe70";
+    const REGISTER: &str = "bfae038300752fe6d01b16dfd27973904dc83333cb01a2a03793630c4130c663";
 
     /// No query, an empty one and a real one are three different requests.
     #[test]
