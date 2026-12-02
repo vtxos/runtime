@@ -807,3 +807,76 @@ async fn a_tenant_cannot_escape_its_directory_even_with_a_hostile_guest() {
     let (status, body) = get_as(&handle, "/escape//http-example/mine.txt", Some(&alice)).await;
     assert_eq!(status, 200, "a tenant could not read its own file: {body}");
 }
+
+/// A body declared larger than the runtime hands a `wasi:http` guest is refused
+/// before any instance exists, and the tenant is none the worse for it.
+#[tokio::test]
+#[ignore = "needs examples/guest-http built for wasm32-wasip2"]
+async fn an_oversized_request_body_is_refused_before_the_guest_runs() {
+    let handle = handle_for(&[]).await;
+    let tenant = identity("bulk");
+    let too_much = vec![0u8; (8 << 20) + 1];
+    let (status, _) = request_as(&handle, "POST", "/files/big", &too_much, Some(&tenant)).await;
+    assert_eq!(status, 413);
+    let (status, body) = get_as(&handle, "/counter", Some(&tenant)).await;
+    assert_eq!(status, 200, "{body}");
+}
+
+/// A request body that never arrives: the guest waits for it, holding its
+/// instance, without spinning.
+struct Stuck;
+
+impl hyper::body::Body for Stuck {
+    type Data = Bytes;
+    type Error = wasmtime_wasi_http::p2::bindings::http::types::ErrorCode;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        _cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<Result<hyper::body::Frame<Self::Data>, Self::Error>>> {
+        std::task::Poll::Pending
+    }
+}
+
+/// Eight tenants each hold a live instance, waiting on bodies that never come;
+/// a ninth is told the runtime is busy rather than handed a ninth instance.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs examples/guest-http built for wasm32-wasip2"]
+async fn a_ninth_concurrent_instance_is_refused_as_busy() {
+    let handle = Arc::new(
+        handle_for(&[])
+            .await
+            .with_timeout(std::time::Duration::from_secs(7)),
+    );
+    let mut stuck = Vec::new();
+    for i in 0..8 {
+        let tenant = identity(&format!("holder-{i}"));
+        signed_in(&handle, &tenant).await;
+        let handle = handle.clone();
+        stuck.push(tokio::spawn(async move {
+            let req = hyper::Request::builder()
+                .method("POST")
+                .uri("http://enclave.test/files/slow")
+                .body(Stuck)
+                .unwrap();
+            handle.handle(Scheme::Http, req, Some(&tenant)).await
+        }));
+    }
+    // Let the eight take their instances before the ninth asks.
+    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+    let ninth = identity("ninth");
+    let started = std::time::Instant::now();
+    let (status, body) = get_as(&handle, "/counter", Some(&ninth)).await;
+    assert_eq!(status, 503, "{body}");
+    assert!(body.contains("busy"), "{body}");
+    assert!(
+        started.elapsed() >= std::time::Duration::from_secs(4),
+        "it waited its turn first"
+    );
+    for held in stuck {
+        let _ = held.await;
+    }
+    // With the eight gone, the ninth is served.
+    let (status, _) = get_as(&handle, "/counter", Some(&ninth)).await;
+    assert_eq!(status, 200);
+}
