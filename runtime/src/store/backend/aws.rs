@@ -363,6 +363,46 @@ impl Backend for AwsS3Backend {
         })
     }
 
+    async fn next_retained_key(&self, prefix: &str, after: &str) -> StoreResult<Option<String>> {
+        // Keys come back in order, so the first page holding any version at
+        // all holds the smallest key. A page may hold only delete markers (they
+        // count against its size), hence the loop.
+        let mut key_marker = Some(after.to_string());
+        let mut version_id_marker = None;
+        loop {
+            let listed = self
+                .client
+                .list_object_versions()
+                .bucket(&self.bucket)
+                .prefix(prefix)
+                .set_key_marker(key_marker.take())
+                .set_version_id_marker(version_id_marker.take())
+                .send()
+                .await
+                .map_err(|e| map_sdk_error("ListObjectVersions", e))?;
+            let found = listed
+                .versions
+                .unwrap_or_default()
+                .into_iter()
+                .filter_map(|v| v.key)
+                .filter(|k| k.as_str() > after)
+                .min();
+            if found.is_some() {
+                return Ok(found);
+            }
+            if !listed.is_truncated.unwrap_or(false) {
+                return Ok(None);
+            }
+            key_marker = listed.next_key_marker;
+            version_id_marker = listed.next_version_id_marker;
+            if key_marker.is_none() {
+                return Err(StoreError::Io(
+                    "ListObjectVersions: truncated without a continuation marker".into(),
+                ));
+            }
+        }
+    }
+
     async fn put_blob(&self, input: PutBlobInput) -> StoreResult<BlobMeta> {
         let key = input.key.clone();
         let body = ByteStream::from(input.body.to_vec());
