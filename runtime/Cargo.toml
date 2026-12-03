@@ -51,7 +51,7 @@ testing = ["dep:tempfile", "dep:clap", "nitro-attestation/testing"]
 
 [dependencies]
 # The roots bucket: anchors, boot records, the registry, the guest.
-aws-sdk-s3             = { workspace = true, features = ["rt-tokio", "rustls", "behavior-version-latest"] }
+aws-sdk-s3             = { workspace = true, features = ["rt-tokio", "default-https-client", "behavior-version-latest"] }
 aws-smithy-runtime-api = { workspace = true }
 aws-smithy-types       = { workspace = true }
 thiserror   = { workspace = true }
@@ -61,9 +61,9 @@ nitro-nsm = { path = "../crates/nitro-nsm" }
 nitro-attestation = { path = "../crates/nitro-attestation" }
 
 # The host compiles components, so it needs cranelift on top of the runtime.
-wasmtime         = { version = "=44.0.0", features = ["component-model", "async", "runtime", "cranelift", "std"] }
+wasmtime         = { version = "=44.0.3", features = ["component-model", "async", "runtime", "cranelift", "std"] }
 wasmtime-wasi    = { workspace = true }
-wasmtime-wasi-io = "=44.0.0"
+wasmtime-wasi-io = "=44.0.3"
 
 # `default-send-request` is deliberately OFF. With it on, `wasi:http`'s
 # outgoing-handler quietly gains a working implementation — a guest could make
@@ -72,7 +72,7 @@ wasmtime-wasi-io = "=44.0.0"
 # becomes a trait method we are *required* to write, so where a guest's request
 # goes is a visible decision rather than a feature flag nobody looked at. See
 # `serve::GuestEgress`.
-wasmtime-wasi-http = { version = "=44.0.0", default-features = false, features = ["p2"] }
+wasmtime-wasi-http = { version = "=44.0.3", default-features = false, features = ["p2"] }
 hyper          = { version = "1", features = ["http1", "http2", "server", "client"] }
 # Protocol chosen per connection rather than per deployment. `auto::Builder`
 # reads the HTTP/2 connection preface before deciding, so one listener serves
@@ -158,30 +158,32 @@ der = { version = "0.7", default-features = false, features = ["alloc", "oid", "
 # a key inside the enclave and omit `Plaintext` entirely, so the parent can
 # proxy the call without being able to read it. SSM holds the resulting
 # ciphertext, and nothing else.
-aws-sdk-kms = { version = "1.51.0", default-features = false, features = ["rt-tokio", "rustls", "behavior-version-latest"] }
-aws-sdk-ssm = { version = "1.56.0", default-features = false, features = ["rt-tokio", "rustls", "behavior-version-latest"] }
+aws-sdk-kms = { version = "1.51.0", default-features = false, features = ["rt-tokio", "default-https-client", "behavior-version-latest"] }
+aws-sdk-ssm = { version = "1.56.0", default-features = false, features = ["rt-tokio", "default-https-client", "behavior-version-latest"] }
 # Which role this enclave runs as, so the KMS key it creates at a release's genesis releases to
 # that role alone. Already in the tree under `aws-config`.
-aws-sdk-sts = { version = "1.103.0", default-features = false, features = ["rt-tokio", "rustls", "behavior-version-latest"] }
+aws-sdk-sts = { version = "1.103.0", default-features = false, features = ["rt-tokio", "default-https-client", "behavior-version-latest"] }
 # Guest stdout and stderr, out to CloudWatch Logs from inside the enclave.
 #
 # Yes, this puts an AWS SDK inside the boundary PCR0 measures — but KMS, SSM and
 # S3 are already here, for the same reason: an enclave with no network of its
-# own still calls AWS over gvproxy. It brings no new crypto stack; kms and ssm
-# already pull `rustls`, which is what the ban above is actually about.
-aws-sdk-cloudwatchlogs = { version = "1.131.0", default-features = false, features = ["rt-tokio", "rustls", "behavior-version-latest"] }
+# own still calls AWS over gvproxy. It brings no new crypto stack: every SDK
+# here uses the SDK's default HTTPS client, rustls on aws-lc-rs, the stack the
+# server already has (`default-https-client`; the SDK's `rustls` feature is the
+# legacy hyper 0.14 client on ring, which is what the ban above is about).
+aws-sdk-cloudwatchlogs = { version = "1.131.0", default-features = false, features = ["rt-tokio", "default-https-client", "behavior-version-latest"] }
 # Telemetry: guest spans to X-Ray and guest metrics to CloudWatch (see src/telemetry).
-aws-sdk-xray       = { version = "1.109.0", default-features = false, features = ["rt-tokio", "rustls", "behavior-version-latest"] }
-aws-sdk-cloudwatch = { version = "1.127.0", default-features = false, features = ["rt-tokio", "rustls", "behavior-version-latest"] }
+aws-sdk-xray       = { version = "1.109.0", default-features = false, features = ["rt-tokio", "default-https-client", "behavior-version-latest"] }
+aws-sdk-cloudwatch = { version = "1.127.0", default-features = false, features = ["rt-tokio", "default-https-client", "behavior-version-latest"] }
 # Background tasks (see src/tasks): EventBridge Scheduler fires them, SQS delivers them, and
 # DynamoDB records them where an operator can see them.
-aws-sdk-scheduler = { version = "1.119.0", default-features = false, features = ["rt-tokio", "rustls", "behavior-version-latest"] }
-aws-sdk-sqs       = { version = "1.119.0", default-features = false, features = ["rt-tokio", "rustls", "behavior-version-latest"] }
-aws-sdk-dynamodb  = { version = "1.136.0", default-features = false, features = ["rt-tokio", "rustls", "behavior-version-latest"] }
+aws-sdk-scheduler = { version = "1.119.0", default-features = false, features = ["rt-tokio", "default-https-client", "behavior-version-latest"] }
+aws-sdk-sqs       = { version = "1.119.0", default-features = false, features = ["rt-tokio", "default-https-client", "behavior-version-latest"] }
+aws-sdk-dynamodb  = { version = "1.136.0", default-features = false, features = ["rt-tokio", "default-https-client", "behavior-version-latest"] }
 # The default credential chain, which resolves through gvproxy to the parent
 # instance's IMDS. Named explicitly rather than relied on as a fallback, so it
 # is obvious *which* identity guest logs are written with.
-aws-config = { workspace = true, features = ["behavior-version-latest", "rt-tokio", "rustls"] }
+aws-config = { workspace = true, features = ["behavior-version-latest", "rt-tokio", "default-https-client"] }
 # Signing the push service's two calls, which `notify::pinpoint` makes itself. Both are in the
 # tree already, under the SDKs above: naming them adds no code to the image, only the ability to
 # sign one request without a generated client.

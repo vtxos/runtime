@@ -307,6 +307,19 @@ thousand sign-ins a second for a minute) and every tenant's verify answers 503 w
 lasts. A per-tenant bound is the follow-up if that ever matters; the parent proxy's rate limit
 (I-layer) is the first line.
 
+Dependency gate, first run (2026-12-03, on the pull request): the licence list is now what the
+tree uses (three workspace crates gained the workspace licence; BlueOak-1.0.0 for `minicbor`);
+17 crates moved to their patched versions within their majors (tokio, rustls 0.23, h2 0.4, url,
+zstd, rustix, cap-primitives, anyhow, crossbeam-epoch, ctutils, webpki-roots, astral-tokio-tar,
+and the yanked chacha20 and spin); the AWS SDKs use their default HTTPS client (rustls 0.23 on
+aws-lc-rs) instead of the legacy hyper 0.14 client, which removes rustls 0.21, webpki 0.101,
+h2 0.3 and ring from the image; wasmtime is pinned at 44.0.3, the last patch of its line. Still
+open, and not fixable inside this change: 24 wasmtime advisories need wasmtime ≥ 48.0.10, 49.0.7
+or 50.0.3 (the 44 line is no longer patched), and crypto-bigint 0.5.5 (RUSTSEC-2026-0387, timing
+variability in constant-time arithmetic) needs k256 0.14 / elliptic-curve 0.14 in `threshold`
+and `enclave-auth`. Decision (2026-12-03): both groups are accepted in `deny.toml` by id with the
+reason, and tracked as R11 and R12, blockers before mainnet; the entries go when the upgrades land.
+
 - [ ] **R1 · Decision + Should · Anchor-chain discovery assumes anchors are never deleted.**
   Where: `runtime/src/store/zfs.rs:408-432` (`chain_tip`: gallop then bisect on existence),
   `:757-768` (`verified_tip` checks tip and tip−1 only), `:1302-1351` (no tip → `zpool create`),
@@ -354,7 +367,7 @@ lasts. A per-tenant bound is the follow-up if that ever matters; the parent prox
   Where: `.github/workflows/ci.yml` and `scripts/ci-check.sh` (no `nix build .#eif --rebuild`,
   no cargo-audit/cargo-deny); `flake.nix:224-228` (kernel, `init`, `nsm.ko` are AWS prebuilt
   blobs pinned by hash). Pinned otherwise: `flake.lock`, `rust-toolchain.toml` 1.98.0, wasmtime
-  `=44.0.0`, `Cargo.lock` with no git sources.
+  `=44.0.3`, `Cargo.lock` with no git sources.
   Change: a CI job that rebuilds the release EIF and publishes PCR0/PCR16 per tag;
   cargo-audit/deny.
 
@@ -376,6 +389,22 @@ lasts. A per-tenant bound is the follow-up if that ever matters; the parent prox
 - [ ] **R10 · Later · Parked task rows uncapped.** `runtime/src/tasks/mod.rs:891-924` stores any
   forged message for an unattached tenant; `:928-957` replays all at catch-up. Park only for a
   live task, one waiting row per task.
+
+- [ ] **R11 · Blocker · wasmtime 44 is no longer patched.** `Cargo.toml`, `runtime/Cargo.toml`
+  pin `=44.0.3`, the last patch of a line the project stopped patching; 24 advisories against
+  wasmtime, wasmtime-wasi and wasmtime-wasi-http (sandbox escapes on trailing-slash paths and
+  renames, unbounded host memory on empty writes, component handle tables capped per instance
+  only, a native stack overflow from an async-lifted callback) are fixed in 48.0.10, 49.0.7 and
+  50.0.3; 51.0.0 is current. The guest is trusted code pinned by PCR16, which lowers but does not
+  remove the weight of guest-driven escapes. Change: upgrade the engine to the newest line in its
+  own pull request, and drop the 24 entries from `deny.toml`. PCR0 changes.
+
+- [ ] **R12 · Blocker · The signer's scalar arithmetic sits on crypto-bigint 0.5.** `threshold`
+  and `enclave-auth` use k256 0.13 / elliptic-curve 0.13, which pin crypto-bigint 0.5.5;
+  RUSTSEC-2026-0387 names secret-dependent branches in its subtraction, division and Montgomery
+  multiplication, fixed in 0.7.6, reachable only through k256 0.14 / elliptic-curve 0.14.
+  Change: migrate both crates (and the React Native client's workspace, which carries its own
+  lock) to k256 0.14, in its own pull request, and drop the entry from `deny.toml`.
 
 Verified sound, for the record: attestation binds `sha256(leaf) ‖ sha256(guest)` and the nonce
 (`serve/attest.rs:232-238`), header stripped on unattested responses, no resumed TLS sessions;

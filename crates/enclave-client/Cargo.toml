@@ -2,6 +2,7 @@
 name = "enclave-client"
 version = "0.1.0"
 edition = "2021"
+license.workspace = true
 description = "Verifies enclave-runtime's attestation documents: the Nitro chain, PCR0 and PCR16, and the binding to the TLS certificate a connection served. Pure Rust; callers own the network."
 
 # Explicit, so the runtime's Nix build can carry this manifest without the

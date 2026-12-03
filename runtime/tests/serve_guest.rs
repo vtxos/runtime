@@ -813,7 +813,7 @@ async fn a_tenant_cannot_escape_its_directory_even_with_a_hostile_guest() {
 #[tokio::test]
 #[ignore = "needs examples/guest-http built for wasm32-wasip2"]
 async fn an_oversized_request_body_is_refused_before_the_guest_runs() {
-    let handle = handle_for(&[]).await;
+    let handle = tenanted().await;
     let tenant = identity("bulk");
     let too_much = vec![0u8; (8 << 20) + 1];
     let (status, _) = request_as(&handle, "POST", "/files/big", &too_much, Some(&tenant)).await;
@@ -843,8 +843,10 @@ impl hyper::body::Body for Stuck {
 #[tokio::test(flavor = "multi_thread")]
 #[ignore = "needs examples/guest-http built for wasm32-wasip2"]
 async fn a_ninth_concurrent_instance_is_refused_as_busy() {
+    // Tenanted, or the eight would queue behind the one anonymous lock and the
+    // ninth would wait its turn in that queue instead of for an instance.
     let handle = Arc::new(
-        handle_for(&[])
+        tenanted()
             .await
             .with_timeout(std::time::Duration::from_secs(7)),
     );
@@ -865,6 +867,7 @@ async fn a_ninth_concurrent_instance_is_refused_as_busy() {
     // Let the eight take their instances before the ninth asks.
     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
     let ninth = identity("ninth");
+    signed_in(&handle, &ninth).await;
     let started = std::time::Instant::now();
     let (status, body) = get_as(&handle, "/counter", Some(&ninth)).await;
     assert_eq!(status, 503, "{body}");
