@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1795883577187,
+  "lastUpdate": 1796286310251,
   "repoUrl": "https://github.com/vtxos/runtime",
   "entries": {
     "Benchmark": [
@@ -659,6 +659,48 @@ window.BENCHMARK_DATA = {
             "name": "guest/dispatch/committing",
             "value": 660752,
             "range": "± 55024",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "joshuaaruokhaitech@gmail.com",
+            "name": "Joshua",
+            "username": "aruokhai"
+          },
+          "committer": {
+            "email": "joshuaaruokhaitech@gmail.com",
+            "name": "Joshua",
+            "username": "aruokhai"
+          },
+          "distinct": true,
+          "id": "9096d925c688a2e96b868d22c7df47c9866a6055",
+          "message": "docs: tick layer 3 in the production-readiness tracker\n\nMerged in pull request #17 (f0a7381): R1-R5, R7-R10. Open: R6 (deferred by\ndecision), R11 (wasmtime upgrade) and R12 (k256 0.14), both blockers before\nmainnet, each its own pull request.\n\nCo-Authored-By: Claude Fable 5.1 <noreply@anthropic.com>",
+          "timestamp": "2026-12-03T10:13:58+02:00",
+          "tree_id": "f04d37bed93b83da8fe3eb61d3f56bca3ad6aee9",
+          "url": "https://github.com/vtxos/runtime/commit/9096d925c688a2e96b868d22c7df47c9866a6055"
+        },
+        "date": 1796286309826,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "guest/instantiate",
+            "value": 32520,
+            "range": "± 2529",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "guest/dispatch/trivial",
+            "value": 173763,
+            "range": "± 6380",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "guest/dispatch/committing",
+            "value": 1022847,
+            "range": "± 1960300",
             "unit": "ns/iter"
           }
         ]
