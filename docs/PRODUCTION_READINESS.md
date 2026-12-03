@@ -287,7 +287,7 @@ on both sides, sighash-compared and witness-verified (`exits.ts:116-167`,
 
 ## Layer 3 · Enclave runtime (this repo)
 
-Committed on branch `vault-production-runtime` (2026-12-03), not merged: R1 (chain resumed only
+Merged to main in pull request #17 (2026-12-03): R1 (chain resumed only
 from its highest surviving anchor: the narrowed guarantee), R2 (publish retried behind the fence,
 anchors only), R3 (per-instance memory limiter, 8 live request instances, 8 MiB body caps),
 `/enclave/health`, a pending anchor blocks the tenant not the worker (T; a timed-out anchor
@@ -299,7 +299,7 @@ matter-money's e2e pack repinned), R5 (release workflow with input rebuilds, car
 enclave-auth tests, flake honours rust-toolchain.toml: PCR0 changes), R7, R8, R9. Not written:
 the h2 per-connection cap test (`#[ignore]`, CI), R6 (deferred by decision). Reviewed twice
 before commit (2026-12-03); what both reviews raised is in the branch. Boxes are ticked when the
-pull request merges.
+pull request merged (ticked 2026-12-03). Open: R6 (deferred), R11 and R12 (blockers, own pull requests).
 
 Residual, R4: the spent-ticket set is one set for every tenant. Registration is open, so one
 registered caller doing verified sign-ins can fill it (65,536 entries, 60 s each: about a
@@ -320,7 +320,7 @@ variability in constant-time arithmetic) needs k256 0.14 / elliptic-curve 0.14 i
 and `enclave-auth`. Decision (2026-12-03): both groups are accepted in `deny.toml` by id with the
 reason, and tracked as R11 and R12, blockers before mainnet; the entries go when the upgrades land.
 
-- [ ] **R1 · Decision + Should · Anchor-chain discovery assumes anchors are never deleted.**
+- [x] **R1 · Decision + Should · Anchor-chain discovery assumes anchors are never deleted.**
   Where: `runtime/src/store/zfs.rs:408-432` (`chain_tip`: gallop then bisect on existence),
   `:757-768` (`verified_tip` checks tip and tip−1 only), `:1302-1351` (no tip → `zpool create`),
   `:1642-1676` (`admit` validates the disk against the tip found).
@@ -335,7 +335,7 @@ reason, and tracked as R11 and R12, blockers before mainnet; the entries go when
   Change: list versions under `anchors/`, take the highest retained key, refuse a chain with a
   hole; never treat "no anchor 0" as genesis for a tenant with a registry record.
 
-- [ ] **R2 · Should · One uncertain anchor publish disables a tenant until the enclave restarts.**
+- [x] **R2 · Should · One uncertain anchor publish disables a tenant until the enclave restarts.**
   Where: `runtime/src/store/zfs.rs:808-811, 841-843` (`last = Err(..)` latched),
   `runtime/src/serve/http.rs:673-688, 1079-1082, 475-480`; `runtime/src/store/backend/aws.rs:140-144`
   (30 s × 3 attempts).
@@ -344,7 +344,7 @@ reason, and tracked as R11 and R12, blockers before mainnet; the entries go when
   Change: re-read the retained `anchors/<seq>`: ours → continue; another writer's → stop;
   absent → retry the publish.
 
-- [ ] **R3 · Should · Guest memory and forwarded request bodies are unbounded.**
+- [x] **R3 · Should · Guest memory and forwarded request bodies are unbounded.**
   Where: no `ResourceLimiter` anywhere in `runtime/src` (README:474 says so);
   `runtime/src/serve/http.rs:1385-1406` caps auth-route bodies (`MAX_BODY`), the guest path at
   `:1436-1454` does not; gRPC messages capped at 4 MiB (`serve/grpc.rs:42`).
@@ -352,7 +352,7 @@ reason, and tracked as R11 and R12, blockers before mainnet; the entries go when
   enclave for everyone.
   Change: per-instance memory limiter on every `Store`; per-request body cap.
 
-- [ ] **R4 · Should · Anonymous callers can exhaust registration, sign-in and disk for good.**
+- [x] **R4 · Should · Anonymous callers can exhaust registration, sign-in and disk for good.**
   Where: `runtime/src/auth/routes.rs:79-83` (64 pending registrations, 300 s),
   `runtime/src/auth/challenge.rs:29-33` (1024 challenges, 60 s, refuse not evict),
   `runtime/src/auth/token.rs:44-51`, `runtime/src/store/registry.rs:295-331, 362-388` (a region
@@ -363,7 +363,7 @@ reason, and tracked as R11 and R12, blockers before mainnet; the entries go when
   Change: rate-limit `/auth/*` at the parent proxy; gate registration (app attestation, invite
   or proof of work) or make a never-anchored region reclaimable.
 
-- [ ] **R5 · Should · No reproducibility or dependency audit in CI.**
+- [x] **R5 · Should · No reproducibility or dependency audit in CI.**
   Where: `.github/workflows/ci.yml` and `scripts/ci-check.sh` (no `nix build .#eif --rebuild`,
   no cargo-audit/cargo-deny); `flake.nix:224-228` (kernel, `init`, `nsm.ko` are AWS prebuilt
   blobs pinned by hash). Pinned otherwise: `flake.lock`, `rust-toolchain.toml` 1.98.0, wasmtime
@@ -376,17 +376,17 @@ reason, and tracked as R11 and R12, blockers before mainnet; the entries go when
   reach, but a new registration phished to the clone's URL gets a 2-of-2 key cosigned by the
   attacker. Include the enclave's role ARN (`keys/kms.rs:248-256`) in `user_data` and pin it in
   the app.
-- [ ] **R7 · Later · Non-canonical scalars accepted on the wire.** `crates/threshold/src/scalar.rs:14-18`
+- [x] **R7 · Later · Non-canonical scalars accepted on the wire.** `crates/threshold/src/scalar.rs:14-18`
   reduces mod n; used by `auth.rs:104-107` and `signer/signing.rs:103-104`. Not exploitable here;
   a BIP-340 conformance gap. Use `Scalar::from_repr`.
-- [ ] **R8 · Later · Plaintext key buffers not zeroized in the KMS unwrap path.**
+- [x] **R8 · Later · Plaintext key buffers not zeroized in the KMS unwrap path.**
   `runtime/src/keys/recipient.rs:125-142, 193-207`, `runtime/src/keys/kms.rs:596-602`,
   `crates/threshold/src/keys.rs:71`. `Zeroizing<Vec<u8>>`.
-- [ ] **R9 · Later · Revocation unreachable; tenant-existence timing oracle.**
+- [x] **R9 · Later · Revocation unreachable; tenant-existence timing oracle.**
   `runtime/src/store/registry.rs:335` (`revoke()` has no production caller) while every sign-in
   pays a retained-version read of `revoked/<tid>` (`auth/routes.rs:464`);
   `routes.rs:456-487` (known vs unknown key differ in cost).
-- [ ] **R10 · Later · Parked task rows uncapped.** `runtime/src/tasks/mod.rs:891-924` stores any
+- [x] **R10 · Later · Parked task rows uncapped.** `runtime/src/tasks/mod.rs:891-924` stores any
   forged message for an unattached tenant; `:928-957` replays all at catch-up. Park only for a
   live task, one waiting row per task.
 
@@ -440,5 +440,6 @@ public-IPv4 egress only; RNG is NSM-only and panics rather than degrades.
 
 | Date | Item | Where |
 | --- | --- | --- |
+| 2026-12-03 | Layer 3 merged: R1–R5, R7–R10 (storage, limits, stateless tickets, CI gate and release workflow, small fixes); R11 and R12 opened | this repo, PR #17, main f0a7381 |
 | 2026-12-02 | Layer 2 code merged (not applied): mainnet env in eu-north-1, alarms, IAM split, deploy checks, RUNBOOK | wave-space/infra PR #11, main 8665d2b |
 | 2026-12-01 | Review delivered; this tracker opened | this file |
