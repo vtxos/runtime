@@ -157,6 +157,14 @@ pub trait TaskTable: Send + Sync {
         generation: [u8; 16],
     ) -> Result<Option<RunRecord>>;
     async fn put_run(&self, run: &RunRecord, expected: Option<u64>) -> Result<bool>;
+    /// A task's newest `limit` occurrences, newest first.
+    async fn recent_runs(
+        &self,
+        tenant: [u8; 16],
+        id: &str,
+        generation: [u8; 16],
+        limit: usize,
+    ) -> Result<Vec<RunRecord>>;
     async fn waiting_runs(&self, tenant: [u8; 16]) -> Result<Vec<RunRecord>>;
 }
 
@@ -283,6 +291,25 @@ impl TaskTable for MemoryTable {
         }
         inner.runs.insert(key, run.clone());
         Ok(true)
+    }
+
+    async fn recent_runs(
+        &self,
+        tenant: [u8; 16],
+        id: &str,
+        generation: [u8; 16],
+        limit: usize,
+    ) -> Result<Vec<RunRecord>> {
+        let inner = self.inner.lock().expect("table mutex");
+        let mut runs: Vec<RunRecord> = inner
+            .runs
+            .values()
+            .filter(|r| r.tenant == tenant && r.id == id && r.generation == generation)
+            .cloned()
+            .collect();
+        runs.sort_by_key(|r| std::cmp::Reverse(r.occurrence));
+        runs.truncate(limit);
+        Ok(runs)
     }
 
     async fn waiting_runs(&self, tenant: [u8; 16]) -> Result<Vec<RunRecord>> {

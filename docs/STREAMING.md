@@ -131,6 +131,10 @@ startup.
 | **guest traps** | the instance is discarded, never reused — a partially-executed call leaves a store that cannot be re-entered |
 | **`grpc-timeout` header** | **not enforced by the runtime.** A `wasi:http` guest gets the header and owns it; an `enclave:rpc` guest never sees headers. The runtime's deadlines are its own, so a client cannot lengthen them |
 | **`wasi:http` 600s between-bytes** | hardcoded in `wasmtime-wasi-http` and not configurable. A ceiling above ours |
+| **request body over 8 MiB** (`wasi:http` guest) | declared up front → 413 before any instance exists; otherwise the guest's read of the body fails with `HttpRequestBodySize`. An `enclave:rpc` guest's messages are capped one by one instead |
+| **sized response over 8 MiB** | a `Content-Length` the runtime will not hold → 502, declared or found out while collecting; a response without `Content-Length` streams unbounded |
+| **instance over 128 MiB** | `memory.grow` fails inside the guest, that call ends, nothing else notices |
+| **every instance in use** | a ninth request instance waits 5 s for one, then 503 |
 
 ## Sessions, retries, duplicates
 

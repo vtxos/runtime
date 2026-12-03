@@ -42,6 +42,7 @@ use cms::content_info::ContentInfo;
 use cms::enveloped_data::{EnvelopedData, RecipientInfo};
 use der::asn1::ObjectIdentifier;
 use der::{Decode, Encode};
+use zeroize::Zeroizing;
 
 /// `id-envelopedData` — the only CMS content type KMS returns here.
 const ID_ENVELOPED_DATA: ObjectIdentifier = ObjectIdentifier::new_unwrap("1.2.840.113549.1.7.3");
@@ -93,7 +94,7 @@ impl RecipientKey {
     }
 
     /// Open a `CiphertextForRecipient` and return what KMS put inside it.
-    pub fn unwrap_ciphertext(&self, ciphertext: &[u8]) -> Result<Vec<u8>> {
+    pub fn unwrap_ciphertext(&self, ciphertext: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
         let enveloped = parse_enveloped(ciphertext)?;
 
         let cek = self.unwrap_key(&enveloped)?;
@@ -101,7 +102,7 @@ impl RecipientKey {
     }
 
     /// Recover the content-encryption key from the single recipient.
-    fn unwrap_key(&self, enveloped: &EnvelopedData) -> Result<Vec<u8>> {
+    fn unwrap_key(&self, enveloped: &EnvelopedData) -> Result<Zeroizing<Vec<u8>>> {
         let recipients = enveloped.recip_infos.0.as_slice();
         // Exactly one. More than one means somebody other than this enclave
         // can also open the content, which is the one thing this whole
@@ -122,7 +123,8 @@ impl RecipientKey {
             );
         }
 
-        let mut out = vec![0u8; self.oaep.min_output_size()];
+        // The content-encryption key lands here: wiped with the buffer, and with the copy.
+        let mut out = Zeroizing::new(vec![0u8; self.oaep.min_output_size()]);
         let plaintext = self
             .oaep
             .decrypt(
@@ -139,7 +141,7 @@ impl RecipientKey {
                      different public key than this boot generated."
                 )
             })?;
-        Ok(plaintext.to_vec())
+        Ok(Zeroizing::new(plaintext.to_vec()))
     }
 }
 
@@ -163,7 +165,7 @@ fn parse_enveloped(ciphertext: &[u8]) -> Result<EnvelopedData> {
 }
 
 /// AES-256-CBC, with the IV from the algorithm parameters.
-fn decrypt_content(enveloped: &EnvelopedData, cek: &[u8]) -> Result<Vec<u8>> {
+fn decrypt_content(enveloped: &EnvelopedData, cek: &[u8]) -> Result<Zeroizing<Vec<u8>>> {
     let content = &enveloped.encrypted_content;
     if content.content_type != ID_DATA {
         bail!(
@@ -190,12 +192,15 @@ fn decrypt_content(enveloped: &EnvelopedData, cek: &[u8]) -> Result<Vec<u8>> {
         .try_into()
         .map_err(|_| anyhow::anyhow!("AES-CBC IV is not {AES_CBC_IV_LEN} bytes"))?;
 
-    let mut buffer = content
-        .encrypted_content
-        .as_ref()
-        .context("the envelope carries no encrypted content")?
-        .as_bytes()
-        .to_vec();
+    // Decrypted in place: the master secret is in here from then on.
+    let mut buffer = Zeroizing::new(
+        content
+            .encrypted_content
+            .as_ref()
+            .context("the envelope carries no encrypted content")?
+            .as_bytes()
+            .to_vec(),
+    );
 
     let key = UnboundCipherKey::new(&AES_256, cek)
         .map_err(|_| anyhow::anyhow!("content-encryption key is not 32 bytes"))?;
@@ -204,7 +209,7 @@ fn decrypt_content(enveloped: &EnvelopedData, cek: &[u8]) -> Result<Vec<u8>> {
     let plaintext = decrypting
         .decrypt(&mut buffer, DecryptionContext::Iv128(iv.into()))
         .map_err(|_| anyhow::anyhow!("decrypting the enveloped content"))?;
-    Ok(plaintext.to_vec())
+    Ok(Zeroizing::new(plaintext.to_vec()))
 }
 
 /// Far above a real EnvelopedData's handful of levels; low enough that `30 80`
@@ -475,7 +480,7 @@ mod tests {
         let key = RecipientKey::generate().unwrap();
         let secret = [0x42u8; 32];
         let opened = key.unwrap_ciphertext(&well_formed(&key, &secret)).unwrap();
-        assert_eq!(opened, secret);
+        assert_eq!(*opened, secret);
     }
 
     /// What KMS actually sends: every constructed value indefinite-length,
@@ -488,7 +493,7 @@ mod tests {
         let der = well_formed(&key, &secret);
         let ber = as_kms_sends(&der);
         assert_ne!(ber, der);
-        assert_eq!(key.unwrap_ciphertext(&ber).unwrap(), secret);
+        assert_eq!(*key.unwrap_ciphertext(&ber).unwrap(), secret);
     }
 
     /// Re-encode one DER value the way KMS does.
@@ -541,7 +546,7 @@ mod tests {
         let payload = b"thirty-one bytes of content xxx";
         assert_eq!(payload.len() % 16, 15);
         let opened = key.unwrap_ciphertext(&well_formed(&key, payload)).unwrap();
-        assert_eq!(opened, payload);
+        assert_eq!(*opened, payload);
     }
 
     /// Two recipients means somebody besides this enclave can open the content.

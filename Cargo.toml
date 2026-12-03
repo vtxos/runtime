@@ -45,8 +45,8 @@ aws-sdk-s3             = { version = "1", default-features = false }
 aws-smithy-runtime-api = "1"
 aws-smithy-types       = "1"
 
-wasmtime      = { version = "=44.0.0", default-features = false, features = ["component-model", "async", "runtime"] }
-wasmtime-wasi = "=44.0.0"
+wasmtime      = { version = "=44.0.3", default-features = false, features = ["component-model", "async", "runtime"] }
+wasmtime-wasi = "=44.0.3"
 
 [profile.release]
 lto = "thin"

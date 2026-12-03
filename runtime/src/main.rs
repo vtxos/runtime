@@ -912,12 +912,22 @@ async fn run() -> Result<enclave_runtime::GuestOutcome> {
                         enclave_runtime::DEFAULT_TOKEN_CAPACITY,
                     ),
                 ));
+                // This boot's ticket key: what makes a sign-in or registration ticket this
+                // enclave's and nobody else's, held only in the store, gone with the process.
+                let ticket_key = {
+                    let mut key = zeroize::Zeroizing::new([0u8; 32]);
+                    entropy
+                        .get_random(&mut key[..])
+                        .context("drawing the ticket key")?;
+                    key
+                };
                 let auth = std::sync::Arc::new(enclave_runtime::AuthEndpoints::new(
                     gate.clone(),
                     keys,
                     zfs.clone(),
                     entropy.clone(),
                     enclave_runtime::auth::ChallengeStore::new(
+                        &ticket_key,
                         enclave_runtime::auth::DEFAULT_TTL,
                         enclave_runtime::auth::DEFAULT_CAPACITY,
                     ),

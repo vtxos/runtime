@@ -168,7 +168,11 @@ async fn start_with_background(background: bool) -> Harness {
         keys,
         fs.clone(),
         entropy.clone(),
-        enclave_runtime::auth::ChallengeStore::new(std::time::Duration::from_secs(60), 256),
+        enclave_runtime::auth::ChallengeStore::new(
+            &[0x42; 32],
+            std::time::Duration::from_secs(60),
+            256,
+        ),
     ));
 
     // Detached deliberately: the collector runs for as long as this
@@ -976,6 +980,42 @@ fn verify_document(h: &Harness, head: &str, nonce: &[u8], presented: &[u8]) {
 
 fn attested(head: &str) -> bool {
     head.to_ascii_lowercase().contains("x-enclave-attestation:")
+}
+
+/// The one route that answers without a token: a probe's 200, carrying no
+/// document, for GET and HEAD, while the rest of `/enclave/` meets the gate.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs examples/guest-http built for wasm32-wasip2"]
+async fn the_health_route_answers_without_a_token_or_a_document() {
+    let h = start().await;
+    let (status, head, body, _) = https_full(
+        h.addr,
+        "GET",
+        enclave_runtime::serve::HEALTH_PATH,
+        None,
+        &[],
+        "",
+    )
+    .await;
+    assert_eq!(status, 200, "{head}");
+    assert_eq!(body, "ok\n");
+    assert!(
+        !attested(&head),
+        "a probe's answer carries no document: {head}"
+    );
+    let (status, head, _, _) = https_full(
+        h.addr,
+        "HEAD",
+        enclave_runtime::serve::HEALTH_PATH,
+        None,
+        &[],
+        "",
+    )
+    .await;
+    assert_eq!(status, 200, "{head}");
+    assert!(!attested(&head));
+    let (status, _, _, _) = https_full(h.addr, "GET", "/enclave/other", None, &[], "").await;
+    assert_eq!(status, 401);
 }
 
 /// **The two answers a client identifies the enclave by: the options calls.**

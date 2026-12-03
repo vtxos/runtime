@@ -60,7 +60,10 @@
 //! blocks reused, and ZFS would then quietly load an older one.
 //!
 //! Anchors cannot be hidden either: they are found by their retained version,
-//! beneath any delete marker, and Object Lock keeps every one.
+//! beneath any delete marker. Object Lock keeps each one only for its
+//! retention; one deleted outright after that leaves a hole, and a chain is
+//! resumed only from its highest surviving anchor: a search that would land
+//! below one still standing refuses the pool instead ([`chain_tip`]).
 //!
 //! ## Releases
 //!
@@ -80,7 +83,7 @@ use std::process::Stdio;
 use std::sync::{Arc, Weak};
 use std::time::{Duration, Instant};
 
-use crate::store::backend::{put_once, Backend, Once};
+use crate::store::backend::{get_once, put_once, Backend, Once};
 use crate::store::crypto::{sign, Hash256, ED25519_PUBLIC_KEY_LEN, ED25519_SIGNATURE_LEN};
 use crate::store::error::{StoreError, StoreResult};
 use crate::store::registry::{Place, Registry};
@@ -405,30 +408,50 @@ async fn exists_raw(roots: &Arc<dyn Backend>, key: &str) -> Result<bool> {
     }
 }
 
-/// The newest number of a contiguous, never-deleted chain: existence is
-/// monotone, so gallop then bisect.
-async fn chain_tip(roots: &Arc<dyn Backend>, key: impl Fn(u64) -> String) -> Result<Option<u64>> {
-    if !exists_raw(roots, &key(0)).await? {
-        return Ok(None);
-    }
-    let (mut lo, mut step) = (0u64, 1u64);
-    while let Some(next) = lo.checked_add(step) {
-        if !exists_raw(roots, &key(next)).await? {
-            break;
+/// The newest number of a chain whose members are never hidden. Existence is
+/// monotone on an intact chain, so gallop then bisect; then one listing of the
+/// keys above the answer proves nothing survives there. A member deleted
+/// outright, once its lock lapsed, leaves a hole: one the probes land on makes
+/// the answer too low while higher members survive, and the pool is refused
+/// rather than resumed below its true tip. One they never probe loses history,
+/// not the tip, and is not noticed.
+async fn chain_tip(
+    roots: &Arc<dyn Backend>,
+    prefix: &str,
+    key: impl Fn(u64) -> String,
+) -> Result<Option<u64>> {
+    let tip = if !exists_raw(roots, &key(0)).await? {
+        None
+    } else {
+        let (mut lo, mut step) = (0u64, 1u64);
+        while let Some(next) = lo.checked_add(step) {
+            if !exists_raw(roots, &key(next)).await? {
+                break;
+            }
+            lo = next;
+            step = step.saturating_mul(2);
         }
-        lo = next;
-        step = step.saturating_mul(2);
-    }
-    let mut hi = lo.saturating_add(step);
-    while hi - lo > 1 {
-        let mid = lo + (hi - lo) / 2;
-        if exists_raw(roots, &key(mid)).await? {
-            lo = mid;
-        } else {
-            hi = mid;
+        let mut hi = lo.saturating_add(step);
+        while hi - lo > 1 {
+            let mid = lo + (hi - lo) / 2;
+            if exists_raw(roots, &key(mid)).await? {
+                lo = mid;
+            } else {
+                hi = mid;
+            }
         }
+        Some(lo)
+    };
+    // No answer: the floor is the prefix itself, and any survivor at all means
+    // this is not a chain to begin, whatever became of its first member.
+    let floor = tip.map_or_else(|| prefix.to_string(), &key);
+    if let Some(stray) = roots.next_retained_key(prefix, &floor).await? {
+        bail!(
+            "{stray} survives above {floor}: the chain under {prefix} cannot be resumed from \
+             here; refusing the pool"
+        );
     }
-    Ok(Some(lo))
+    Ok(tip)
 }
 
 /// Whether a generation of this pool exists, verifying it so a host cannot
@@ -464,8 +487,9 @@ async fn claim_generation(
     retention: Duration,
     clock: &Arc<dyn TrustedClock>,
 ) -> Result<u64> {
+    let prefix = format!("{anchor_prefix}generations/");
     for _ in 0..1024 {
-        let generation = chain_tip(roots, |g| generation_key(anchor_prefix, g))
+        let generation = chain_tip(roots, &prefix, |g| generation_key(anchor_prefix, g))
             .await?
             .map_or(0, |t| t + 1);
         let key = generation_key(anchor_prefix, generation);
@@ -776,9 +800,11 @@ impl Pool {
     /// with an anchor it does not know was published.
     ///
     /// Before the marker is written a failure changes nothing and is only
-    /// returned. From the marker on it stops anchoring for good, an uncertain
-    /// publish included: retrying could publish over a lost race, or past a
-    /// state the host has since rewritten.
+    /// returned. From the marker on, a publish whose outcome the bucket cannot
+    /// confirm is read back, and the same sealed anchor is tried again behind
+    /// the fence while it stays unknown ([`Pool::publish`]); a lost race, a
+    /// supersession, or an outcome still unknown after the last try stops
+    /// anchoring this pool for good, until the process restarts.
     pub async fn anchor(self: &Arc<Self>) -> Result<()> {
         if !self.pool {
             return Ok(());
@@ -787,6 +813,12 @@ impl Pool {
         tokio::spawn(async move { zfs.anchor_now(false).await })
             .await
             .context("the anchor's task died")?
+    }
+
+    /// Whether an anchor is being published right now: `anchor_now` holds
+    /// `last` from the sync to the publish's outcome, retries included.
+    fn anchor_in_flight(&self) -> bool {
+        self.last.try_lock().is_err()
     }
 
     /// Anchor even with nothing new on the disk, so the chain names this
@@ -839,6 +871,12 @@ impl Pool {
                 Ok(())
             }
             Err(e) => {
+                tracing::error!(
+                    seq = prev.seq + 1,
+                    pool = %hex::encode(self.pool_id),
+                    error = %format!("{e:#}"),
+                    "zfs anchoring stopped for this pool until restart"
+                );
                 *last = Err(format!("{e:#}"));
                 Err(e)
             }
@@ -876,25 +914,10 @@ impl Pool {
         #[cfg(feature = "testing")]
         hook("after-sync", format!("seq={seq} txg={txg}")).await;
         // The fence, checked as late as possible before the publish that would
-        // acknowledge these writes: if a newer enclave has attached this pool,
-        // this one is superseded and must not publish. The marker is already on
-        // the disk, which is harmless — nothing was acknowledged, and the next
-        // attach's admission handles an unpublished marker.
-        if generation_exists(
-            &self.roots,
-            &self.keys,
-            &self.anchor_prefix,
-            &self.pool_id,
-            self.generation + 1,
-        )
-        .await?
-        {
-            bail!(
-                "a newer generation ({}) of this pool exists; this enclave is superseded \
-                 and will not anchor it",
-                self.generation + 1
-            );
-        }
+        // acknowledge these writes. The marker is already on the disk, which is
+        // harmless — nothing was acknowledged, and the next attach's admission
+        // handles an unpublished marker.
+        self.fence().await?;
         let anchor = Anchor::seal(
             &self.keys,
             prev,
@@ -949,19 +972,87 @@ impl Pool {
 
     /// The newest anchor of this pool's chain, or `None` if it has none.
     async fn find_tip(&self) -> Result<Option<u64>> {
-        chain_tip(&self.roots, |seq| self.anchor_key(seq)).await
+        let prefix = format!("{}anchors/", self.anchor_prefix);
+        chain_tip(&self.roots, &prefix, |seq| self.anchor_key(seq)).await
+    }
+
+    /// Refuse to publish once a newer generation of this pool exists: a newer
+    /// enclave has attached it, and this one is superseded. Checked before
+    /// every PUT, the retries included: a newer enclave may arrive during any
+    /// uncertainty.
+    async fn fence(&self) -> Result<()> {
+        if generation_exists(
+            &self.roots,
+            &self.keys,
+            &self.anchor_prefix,
+            &self.pool_id,
+            self.generation + 1,
+        )
+        .await?
+        {
+            bail!(
+                "a newer generation ({}) of this pool exists; this enclave is superseded \
+                 and will not anchor it",
+                self.generation + 1
+            );
+        }
+        Ok(())
     }
 
     /// Publish `seq`, winning or losing the race for it.
+    ///
+    /// A PUT that fails in transit may have landed (the response was lost), and
+    /// one refused as existing may be refusing our own bytes (the client retried
+    /// a PUT that had landed): the retained version decides. Ours → published.
+    /// Another's → lost, for good. Nothing there, or no answer → unknown, and
+    /// the same sealed anchor is tried again behind the fence, a bounded number
+    /// of times; retrying the same bytes is admissible because admission takes
+    /// a successor marker with any nonce. Still unknown after the last try, the
+    /// caller latches, and only a restart anchors this pool again.
     async fn publish(&self, seq: u64, body: Bytes) -> Result<()> {
         let key = self.anchor_key(seq);
         let until = retain_until(&self.clock, self.retention)?;
-        match put_once(&self.roots, &key, body, until).await? {
-            Once::Won => Ok(()),
-            Once::Lost => bail!("another writer published anchor {seq} first"),
+        let mut unknown = String::new();
+        for attempt in 1..=PUBLISH_ATTEMPTS {
+            if attempt > 1 {
+                self.fence().await?;
+            }
+            let put = put_once(&self.roots, &key, body.clone(), until).await;
+            if let Ok(Once::Won) = put {
+                return Ok(());
+            }
+            unknown = match (put, get_once(&self.roots, &key).await) {
+                (Ok(Once::Won), _) => return Ok(()),
+                (_, Ok(Some(kept))) if kept == body => return Ok(()),
+                (_, Ok(Some(_))) => bail!("another writer published anchor {seq} first"),
+                (Ok(Once::Lost), Ok(None)) => {
+                    bail!("anchor {seq} was refused as existing, yet nothing is retained there")
+                }
+                (Err(e), Ok(None)) => format!("the PUT failed ({e}) and nothing is retained"),
+                (Ok(Once::Lost), Err(e)) => {
+                    format!("the PUT was refused and reading back failed ({e})")
+                }
+                (Err(p), Err(e)) => format!("the PUT failed ({p}) and reading back failed ({e})"),
+            };
+            tracing::warn!(
+                seq,
+                attempt,
+                pool = %hex::encode(self.pool_id),
+                %unknown,
+                "anchor publish outcome unknown; trying the same anchor again behind the fence"
+            );
+            if attempt < PUBLISH_ATTEMPTS {
+                tokio::time::sleep(PUBLISH_BACKOFF * attempt).await;
+            }
         }
+        bail!("anchor {seq}: outcome unknown after {PUBLISH_ATTEMPTS} attempts ({unknown})")
     }
 }
+
+/// How often one sealed anchor is offered to the bucket before its outcome is
+/// given up as unknown, and how long between offers.
+const PUBLISH_ATTEMPTS: u32 = 3;
+const PUBLISH_BACKOFF: Duration = Duration::from_secs(1);
 
 /// What [`Zfs::attach`] found: a pool already attached, or one it attached now.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1189,7 +1280,7 @@ impl Zfs {
             None => {
                 let zfs = self.clone();
                 let key = key.clone();
-                tokio::spawn(async move {
+                let outcome = tokio::spawn(async move {
                     let mut arrival = Arrival::Returning;
                     let attached = cell
                         .get_or_try_init(|| async {
@@ -1209,7 +1300,16 @@ impl Zfs {
                     Ok::<_, AttachError>((attached, arrival))
                 })
                 .await
-                .map_err(|e| AttachError::Other(anyhow!("the attach's task died: {e}")))??
+                .map_err(|e| AttachError::Other(anyhow!("the attach's task died: {e}")))?;
+                match outcome {
+                    Ok(pair) => pair,
+                    Err(e) => {
+                        // Nothing came of it: the slot goes back, so a failed
+                        // attach is not counted among the regions in use.
+                        self.forget_slot(tenant);
+                        return Err(e);
+                    }
+                }
             }
         };
         if !attached.key.ct_eq(key) || attached.place != place {
@@ -1243,6 +1343,19 @@ impl Zfs {
             map.insert(tenant, Slot::default());
         }
         Ok(map.get(&tenant).expect("just inserted").clone())
+    }
+
+    /// Give a slot back after an attach that came to nothing, unless it was
+    /// filled or another attach of the same tenant still holds it (clones are
+    /// only taken under this lock, so the count is exact here).
+    fn forget_slot(&self, tenant: [u8; 16]) {
+        let mut map = self.tenants.lock().expect("tenants mutex");
+        if map
+            .get(&tenant)
+            .is_some_and(|cell| cell.get().is_none() && Arc::strong_count(cell) == 1)
+        {
+            map.remove(&tenant);
+        }
     }
 
     async fn run_loaders(&self, tenant: [u8; 16]) -> Result<()> {
@@ -1298,7 +1411,12 @@ impl Zfs {
             self.release,
         );
         // The key first, against the chain in the bucket: nothing is claimed
-        // or mapped for a key that does not open this pool.
+        // or mapped for a key that does not open this pool. An enclave still
+        // anchoring this pool can publish between the tip search's last probe
+        // and its listing, and this attach then fails as "survives above" before
+        // it has claimed the generation that would fence that enclave; the next
+        // attempt finds the new tip. Two enclaves on one pool at once is what a
+        // deployment avoids by stopping the old one first, not a steady state.
         let tip = match pool.verified_tip().await {
             Ok(tip) => tip,
             Err(e)
@@ -1456,6 +1574,16 @@ impl Zfs {
             Some(attached) => attached.pool.anchor().await,
             None => Ok(()),
         }
+    }
+
+    /// Whether an anchor of this tenant's pool is still being published. A
+    /// caller holding the tenant's turn and finding one is looking at an anchor
+    /// whose waiter gave up (a task's, past its deadline): the tenant's work is
+    /// refused until it resolves, so nothing writes under an unresolved anchor
+    /// and no second one piles up behind it.
+    pub fn anchor_in_flight(&self, tenant_id: [u8; 16]) -> bool {
+        self.attached(tenant_id)
+            .is_some_and(|attached| attached.pool.anchor_in_flight())
     }
 
     /// Keep this tenant's key for this release, so its background work runs
@@ -2328,6 +2456,245 @@ timestamp    message
             .unwrap_err();
         assert!(format!("{err:#}").contains("superseded"), "{err:#}");
         new.attached([1; 16]).unwrap().pool.stamp().await.unwrap();
+    }
+
+    /// Tenant 1 on a fresh store with `stamps` anchors past genesis: anchors
+    /// `0..=stamps`. The store is returned too, so the pool outlives nothing.
+    async fn chain_of(
+        disk: &Disk,
+        roots: Arc<dyn Backend>,
+        stamps: u64,
+    ) -> (Arc<Zfs>, Place, TenantKey, Arc<Pool>) {
+        let fs = Zfs::scratch_on(disk, roots).await;
+        let place = fs.registry().claim_place([1; 16]).await.unwrap();
+        let key = TenantKey::from_bytes([1; 32]);
+        fs.attach([1; 16], place, &key).await.unwrap();
+        let pool = fs.attached([1; 16]).unwrap().pool.clone();
+        for _ in 0..stamps {
+            pool.stamp().await.unwrap();
+        }
+        (fs, place, key, pool)
+    }
+
+    /// A fresh store refuses to attach tenant 1: why, as the error says.
+    async fn refused(
+        disk: &Disk,
+        roots: Arc<dyn Backend>,
+        place: Place,
+        key: &TenantKey,
+    ) -> String {
+        let fs = Zfs::scratch_on(disk, roots).await;
+        let err = fs.attach([1; 16], place, key).await.unwrap_err();
+        assert!(!fs.is_attached([1; 16]));
+        match err {
+            AttachError::Other(e) => format!("{e:#}"),
+            other => panic!("refused for another reason: {other:?}"),
+        }
+    }
+
+    /// An anchor deleted outright once its lock lapsed, where the search lands
+    /// on it: with 0..=6 kept and 5 gone, the gallop probes 1, 3 and 7, and the
+    /// bisection between 3 and 7 finds 5 missing and answers 4, while 6
+    /// survives above. Resuming at 4 would be a rollback, so the pool is
+    /// refused.
+    #[tokio::test]
+    async fn a_deleted_anchor_the_search_lands_on_refuses_the_pool() {
+        let disk = Disk::scratch().unwrap();
+        let mem = MemoryBackend::new();
+        let roots: Arc<dyn Backend> = Arc::new(mem.clone());
+        let (_fs, place, key, pool) = chain_of(&disk, roots.clone(), 6).await;
+        mem.expunge(&pool.anchor_key(5));
+        let why = refused(&disk, roots, place, &key).await;
+        assert!(why.contains("cannot be resumed"), "{why}");
+    }
+
+    /// Genesis is never run again over a chain that still has an anchor: with
+    /// 0 gone and 1..=2 kept, the pool is refused, not formatted afresh.
+    #[tokio::test]
+    async fn a_deleted_genesis_anchor_does_not_reformat_the_pool() {
+        let disk = Disk::scratch().unwrap();
+        let mem = MemoryBackend::new();
+        let roots: Arc<dyn Backend> = Arc::new(mem.clone());
+        let (_fs, place, key, pool) = chain_of(&disk, roots.clone(), 2).await;
+        mem.expunge(&pool.anchor_key(0));
+        let why = refused(&disk, roots.clone(), place, &key).await;
+        assert!(why.contains("cannot be resumed"), "{why}");
+        assert!(
+            !exists_raw(&roots, &pool.anchor_key(0)).await.unwrap(),
+            "no new genesis was written"
+        );
+    }
+
+    /// Generations are a chain of the same kind: the fence is found at its
+    /// newest or not at all, never claimed below a survivor.
+    #[tokio::test]
+    async fn a_deleted_generation_refuses_the_pool() {
+        let disk = Disk::scratch().unwrap();
+        let mem = MemoryBackend::new();
+        let roots: Arc<dyn Backend> = Arc::new(mem.clone());
+        let (_fs0, place, key, pool) = chain_of(&disk, roots.clone(), 0).await;
+        let fs1 = Zfs::scratch_on(&disk, roots.clone()).await;
+        fs1.attach([1; 16], place, &key).await.unwrap();
+        mem.expunge(&generation_key(&pool.anchor_prefix, 0));
+        let why = refused(&disk, roots, place, &key).await;
+        assert!(why.contains("generations/"), "{why}");
+        assert!(why.contains("cannot be resumed"), "{why}");
+    }
+
+    /// A delete marker hides nothing: the anchor is found by its retained
+    /// version, as before, and the chain is intact.
+    #[tokio::test]
+    async fn a_hidden_anchor_is_not_a_hole() {
+        let disk = Disk::scratch().unwrap();
+        let roots: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+        let (_fs, place, key, pool) = chain_of(&disk, roots.clone(), 2).await;
+        roots.delete_blob(&pool.anchor_key(2)).await.unwrap();
+        let fs = Zfs::scratch_on(&disk, roots).await;
+        fs.attach([1; 16], place, &key).await.unwrap();
+    }
+
+    /// A PUT that failed in transit and left nothing behind is tried again, and
+    /// the pool goes on anchoring: no latch for a transient failure.
+    #[tokio::test]
+    async fn a_publish_that_failed_in_transit_is_retried_not_latched() {
+        let disk = Disk::scratch().unwrap();
+        let mem = MemoryBackend::new();
+        let roots: Arc<dyn Backend> = Arc::new(mem.clone());
+        let (_fs, _place, _key, pool) = chain_of(&disk, roots.clone(), 0).await;
+        mem.fail_next_put(StoreError::Io("the network blinked".into()));
+        pool.stamp().await.unwrap();
+        pool.stamp().await.unwrap();
+        assert!(exists_raw(&roots, &pool.anchor_key(2)).await.unwrap());
+    }
+
+    /// A PUT the bucket kept but answered with an error is ours: read back and
+    /// recognised, not published twice and not latched.
+    #[tokio::test]
+    async fn a_publish_the_bucket_kept_but_reported_failed_is_ours() {
+        let disk = Disk::scratch().unwrap();
+        let mem = MemoryBackend::new();
+        let roots: Arc<dyn Backend> = Arc::new(mem.clone());
+        let (_fs, _place, _key, pool) = chain_of(&disk, roots.clone(), 0).await;
+        mem.fail_next_put_after_storing(StoreError::Io("the answer was lost".into()));
+        pool.stamp().await.unwrap();
+        assert!(exists_raw(&roots, &pool.anchor_key(1)).await.unwrap());
+        assert!(!exists_raw(&roots, &pool.anchor_key(2)).await.unwrap());
+        pool.stamp().await.unwrap();
+        assert!(exists_raw(&roots, &pool.anchor_key(2)).await.unwrap());
+    }
+
+    /// Somebody else's bytes at the next anchor are a lost race, and that is
+    /// final: no retry, and the pool stays stopped.
+    #[tokio::test]
+    async fn a_lost_anchor_race_still_stops_anchoring() {
+        let disk = Disk::scratch().unwrap();
+        let roots: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+        let (_fs, _place, _key, pool) = chain_of(&disk, roots.clone(), 0).await;
+        roots
+            .put_blob(crate::store::backend::PutBlobInput::new(
+                pool.anchor_key(1),
+                Bytes::from_static(b"somebody else's anchor"),
+            ))
+            .await
+            .unwrap();
+        let err = pool.stamp().await.unwrap_err();
+        assert!(format!("{err:#}").contains("another writer"), "{err:#}");
+        let err = pool.stamp().await.unwrap_err();
+        assert!(format!("{err:#}").contains("stopped"), "{err:#}");
+    }
+
+    /// The fence stands before every retry: a PUT that failed, with a read-back
+    /// that failed too, is unknown; a newer enclave attaches meanwhile; the
+    /// retry sees its generation and refuses, publishing nothing.
+    #[tokio::test(start_paused = true)]
+    async fn a_retry_after_an_unreadable_outcome_respects_a_newer_generation() {
+        let disk = Disk::scratch().unwrap();
+        let mem = MemoryBackend::new();
+        let roots: Arc<dyn Backend> = Arc::new(mem.clone());
+        let (_old, place, key, pool) = chain_of(&disk, roots.clone(), 0).await;
+        // The stamp's PUT waits at the door; the world moves on meanwhile.
+        let hung = mem.hang_next_put(StoreError::Io("the network blinked".into()));
+        let stamping = {
+            let pool = pool.clone();
+            tokio::spawn(async move { pool.stamp().await })
+        };
+        hung.entered().await;
+        let newer = Zfs::scratch_on(&disk, roots.clone()).await;
+        newer.attach([1; 16], place, &key).await.unwrap();
+        // The PUT fails, and so does reading back what the bucket holds.
+        mem.fail_next_read(StoreError::Io("and again".into()));
+        hung.release();
+        let err = stamping.await.unwrap().unwrap_err();
+        assert!(format!("{err:#}").contains("superseded"), "{err:#}");
+        // The newer enclave's stamp is anchor 1; the old one published nothing after it.
+        assert!(!exists_raw(&roots, &pool.anchor_key(2)).await.unwrap());
+    }
+
+    /// An attach that fails leaves no slot behind: the region count is of pools
+    /// in use, and the right key attaches afterwards.
+    #[tokio::test]
+    async fn a_failed_attach_does_not_keep_a_slot() {
+        let disk = Disk::scratch().unwrap();
+        let roots: Arc<dyn Backend> = Arc::new(MemoryBackend::new());
+        let (_fs, place, key, _pool) = chain_of(&disk, roots.clone(), 0).await;
+        let fs = Zfs::scratch_on(&disk, roots).await;
+        let wrong = TenantKey::from_bytes([2; 32]);
+        assert!(matches!(
+            fs.attach([1; 16], place, &wrong).await,
+            Err(AttachError::WrongKey)
+        ));
+        assert!(
+            fs.tenants.lock().unwrap().is_empty(),
+            "the slot was given back"
+        );
+        assert!(matches!(
+            fs.attach([1; 16], place, &key).await,
+            Ok(Arrival::Returning)
+        ));
+    }
+
+    /// An anchor is in flight from the moment its publish is waiting on the
+    /// bucket until that resolves, and not otherwise.
+    #[tokio::test]
+    async fn an_anchor_is_in_flight_while_its_publish_waits() {
+        let disk = Disk::scratch().unwrap();
+        let mem = MemoryBackend::new();
+        let roots: Arc<dyn Backend> = Arc::new(mem.clone());
+        let (fs, _place, _key, pool) = chain_of(&disk, roots.clone(), 0).await;
+        assert!(!fs.anchor_in_flight([1; 16]));
+        let hung = mem.hang_next_put(StoreError::Io("slow bucket".into()));
+        let stamping = {
+            let pool = pool.clone();
+            tokio::spawn(async move { pool.stamp().await })
+        };
+        hung.entered().await;
+        assert!(fs.anchor_in_flight([1; 16]));
+        // Released as a failure with nothing stored: the retry publishes, and the flight ends.
+        hung.release();
+        stamping.await.unwrap().unwrap();
+        assert!(!fs.anchor_in_flight([1; 16]));
+        assert!(
+            !fs.anchor_in_flight([9; 16]),
+            "a tenant not attached has no anchor in flight"
+        );
+    }
+
+    /// What the search never probes it cannot notice: with 0..=10 kept and 2
+    /// gone, the probes land on 0, 1, 3, 7, 15, 11, 9 and 10, and the chain
+    /// resumes at its true tip. History below is lost; the tip, which admission
+    /// checks the disk against, is not. This is the guarantee's edge, kept
+    /// honest here.
+    #[tokio::test]
+    async fn a_hole_the_search_never_probes_keeps_the_true_tip() {
+        let disk = Disk::scratch().unwrap();
+        let mem = MemoryBackend::new();
+        let roots: Arc<dyn Backend> = Arc::new(mem.clone());
+        let (_fs, place, key, pool) = chain_of(&disk, roots.clone(), 10).await;
+        mem.expunge(&pool.anchor_key(2));
+        let fs = Zfs::scratch_on(&disk, roots.clone()).await;
+        fs.attach([1; 16], place, &key).await.unwrap();
+        // Opened at 10 and stamped on opening: 11 exists.
+        assert!(exists_raw(&roots, &pool.anchor_key(11)).await.unwrap());
     }
 
     /// A store opened only by releases at or past the one that last wrote it;

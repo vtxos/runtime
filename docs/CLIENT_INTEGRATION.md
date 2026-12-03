@@ -134,7 +134,7 @@ first.
 ```
 1.  POST /auth/register/options
     {"dkg": {"round1_package": "<the app's round one: commitment and proof of knowledge>"}}
-      → 200 {"registration_id": "<base64url, 16 bytes>",
+      → 200 {"registration_id": "<base64url, 56 bytes: an opaque ticket>",
              "dkg": {"round1_package": "<the runtime's round one>",
                      "round2_package": "<f_c(id_w): the share the runtime deals the app>"}}
       + header x-enclave-attestation: <base64 COSE_Sign1>
@@ -146,7 +146,8 @@ first.
 
 4.  POST /auth/register/verify                     — on the pinned certificate only
     {"registration_id": "...",
-     "dkg": {"round2_package": "<f_w(id_c): the share the app deals the runtime>"},
+     "dkg": {"round1_package": "<the app's round one again, as sent in step 1>",
+             "round2_package": "<f_w(id_c): the share the app deals the runtime>"},
      "signature": "<hex, 64 bytes: BIP-340 by x_w over the register message>",
      "ecdh": {"share": "...", "a": "...", "b": "...", "s": "..."}}
       → 200 {"tenant_id": "<hex, 16 bytes>",
@@ -185,9 +186,10 @@ already on record with this same key, the same wallet registering again,
 nothing is written and the call opens its data. The same tenant with other
 shares gets 409; a revoked one gets 401.
 
-**`registration_id`** is good for one `register/verify`, within five minutes.
-That call consumes it whether or not it succeeds. After a failure, start again
-from `register/options`; reusing the id gets a 403.
+**`registration_id`** is a ticket: the runtime keeps nothing when it issues it.
+It is good within five minutes for a `register/verify` carrying the same round
+one, and is spent by the one that verifies; a second `register/verify` with it
+gets a 403. A failed attempt leaves it good for a better answer within its time.
 
 **The runtime's polynomial is derived, not random.** Each coefficient is
 HKDF-SHA256 with the operator master as input key material and
@@ -214,7 +216,7 @@ been checked.
 ```
 1.  POST /auth/request/options
     {"group_key": "<X, hex>", "method": "POST", "path": "/sign", "query": null}
-      → 200 {"challenge_id": "<base64url, 16 bytes>"}
+      → 200 {"challenge_id": "<base64url, 56 bytes: an opaque ticket>"}
       + header x-enclave-attestation: <base64 COSE_Sign1>
 
 2.  verify that document against this connection (Step 2, below),
@@ -222,6 +224,7 @@ been checked.
 
 3.  POST /auth/request/verify                      — on the pinned certificate only
     {"challenge_id": "...",
+     "group_key": "<X, hex>", "method": "POST", "path": "/sign", "query": null,
      "signature": "<hex, 64 bytes: BIP-340 by x_w over the request message>",
      "ecdh": {<the app's partial>}}
       → 200 {"token": "...", "expires_in_secs": 60, "ecdh": {<the runtime's partial>}}
@@ -234,7 +237,11 @@ for the tenant that `group_key` names. A token moved to another route is refused
 — enforced, not advisory.
 - The runtime issues a challenge for any well-formed key, with a document all
   the same, so asking for one says nothing about which keys are tenants.
-- A challenge is single use and lasts 60 seconds.
+- A challenge is a ticket: the runtime keeps nothing when it issues one, so
+  asking costs it nothing. It lasts 60 seconds and is spent by the sign-in that
+  verifies; a bad answer leaves it good. `request/verify` sends the group key
+  and the interaction again, since the runtime kept nothing: the ticket binds
+  them, and a ticket moved to another interaction or tenant is refused.
 
 **Every sign-in carries the partial.** It is what opens the tenant's data when
 that is closed, after a restart for instance. The app cannot know whether it
@@ -257,7 +264,9 @@ document. That covers:
 The enclave's log records which check failed. The answer does not say.
 
 **Other answers:**
-- 503 `try again`, when too many challenges or registrations are outstanding.
+- 503 `try again`, when too many sign-ins verified within one lifetime (the
+  spent-ticket set is full), or more than four auth calls are in flight on one
+  connection.
 - 503, when the operator master is not provisioned.
 - 409 `this tenant was last served by a newer release`.
 
@@ -278,7 +287,7 @@ request:   "request",  challenge_id,    X, id_w, certificate, method, path, quer
 ```
 
 The fields:
-- `registration_id`, `challenge_id`: the 16 decoded bytes.
+- `registration_id`, `challenge_id`: the decoded ticket, 56 bytes, as received.
 - `X`: compressed, 33 bytes.
 - `id_w`: the app's FROST identifier, 32 bytes, big-endian.
 - `certificate`: SHA-256 of the DER of the certificate this TLS connection was
@@ -296,8 +305,8 @@ Test vectors, with `X` = `02` × 33, `id_w` = `01` × 32 and a certificate hash 
 
 | message | inputs | `m` |
 |---|---|---|
-| register | `registration_id` = `07` × 16 | `8df647a0fa17dbe593f73e94b149eb02d11b896c7e68c53c9e5458a6dd1a6325` |
-| request | `challenge_id` = `09` × 16, `POST /sign`, no query | `8478b9e19a9acda3141924f43138ad7e96d6250eadffc5b8067d9b0957a846d4` |
+| register | `registration_id` = `07` × 56 | `bfae038300752fe6d01b16dfd27973904dc83333cb01a2a03793630c4130c663` |
+| request | `challenge_id` = `09` × 56, `POST /sign`, no query | `8b72076c84cba666f06bef893928b2fa36b1a1a2b2934404e2e10e9d1ddffe70` |
 
 ### The tenant key
 
@@ -529,8 +538,8 @@ against real hardware before you ship.
 |---|---|
 | URL | `https://127.0.0.1:8443` (override with `--port`) |
 | certificate | self-signed for `localhost`, new at every boot; pinned by its hash, its name never checked |
-| registration | the two calls within 5 minutes; the id is single use |
-| challenge TTL | 60s, single use |
+| registration | the two calls within 5 minutes; the ticket is spent by the verify that succeeds |
+| challenge TTL | 60s; a ticket, spent by the sign-in that verifies |
 | token TTL | 60s, single use |
 
 ## Reference client

@@ -69,6 +69,7 @@ use aws_sdk_kms::types::{
 };
 use base64::Engine as _;
 use nitro_nsm::{AttestationRequest, Nsm};
+use zeroize::Zeroizing;
 
 use super::recipient::RecipientKey;
 use super::{policy, MasterKeySource, SealedKey};
@@ -593,7 +594,7 @@ fn role_arn(caller: &str) -> Result<String> {
     )
 }
 
-fn to_secret(bytes: Vec<u8>) -> Result<MasterSecret> {
+fn to_secret(bytes: Zeroizing<Vec<u8>>) -> Result<MasterSecret> {
     let raw: [u8; 32] = bytes
         .as_slice()
         .try_into()

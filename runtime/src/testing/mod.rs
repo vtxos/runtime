@@ -187,7 +187,7 @@ impl Enclave {
             keys,
             fs.clone(),
             entropy.clone(),
-            crate::auth::ChallengeStore::new(std::time::Duration::from_secs(60), 256),
+            crate::auth::ChallengeStore::new(&[0x42; 32], std::time::Duration::from_secs(60), 256),
         ));
 
         // Detached: the collector runs as long as this environment can send,

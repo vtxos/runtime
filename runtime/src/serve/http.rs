@@ -168,6 +168,42 @@ const ACCEPT_BACKOFF: Duration = Duration::from_millis(100);
 /// holds it until the process ends.
 const DEFAULT_MAX_INTERACTION: Duration = Duration::from_secs(300);
 
+/// Request instances alive at once, tenants and anonymous callers together;
+/// task attempts have their own eight. With [`crate::state::INSTANCE_MEMORY_LIMIT`]
+/// this is the ceiling on what guests can hold in a 3 GiB enclave.
+const MAX_REQUEST_INSTANCES: usize = 8;
+
+/// How long a request waits for an instance before it is refused as busy.
+const INSTANCE_WAIT: Duration = Duration::from_secs(5);
+
+/// `/auth/*` calls one connection may have in flight at once.
+const MAX_AUTH_IN_FLIGHT_PER_CONNECTION: usize = 4;
+
+/// HTTP/2 streams one connection may have open at once (hyper's default is 200).
+const MAX_H2_STREAMS: u32 = 32;
+
+/// How long a task attempt waits for its writes to be anchored before giving
+/// the worker back. A policy on the worker, not a bound on the anchor: one
+/// slow publish attempt alone can outlast it (the S3 client allows 90 s per
+/// call, and an attempt is a PUT and a read-back). Past it the attempt is
+/// recorded as failed and redelivered while the anchor carries on and holds the
+/// tenant, so an occurrence whose anchor was merely slow runs again, which a
+/// task must survive anyway: a crash between the run and its record does the
+/// same.
+const TASK_ANCHOR_TIMEOUT: Duration = Duration::from_secs(120);
+
+/// The one path that answers without a token or a document: a fixed 200 from
+/// the first line of routing, for an external probe. It proves the accept
+/// loop, the TLS handshake inside the enclave, hyper and the executor are
+/// alive, and touches nothing else: no store, no attestation device, no guest.
+pub const HEALTH_PATH: &str = "/enclave/health";
+
+/// The most the runtime hands a `wasi:http` guest as a request body, or holds
+/// of a sized response before sending it. A guest that reads a body whole
+/// reads at most this; an `enclave:rpc` guest's messages are capped one by one
+/// ([`grpc::MAX_MESSAGE_BYTES`]) instead.
+const MAX_BUFFERED_BODY: u64 = 8 << 20;
+
 /// The store one call runs in.
 struct GuestInstance {
     store: Store<State>,
@@ -253,6 +289,9 @@ pub struct ServeHandle {
     /// memories, which is the same exhaustion a per-tenant lock prevents for
     /// everybody who *is* identified.
     anonymous: Arc<tokio::sync::Mutex<()>>,
+    /// The request instances alive at once, over every tenant: a wasm linear
+    /// memory each, bounded in number here and in size by the store's limiter.
+    instances: Arc<tokio::sync::Semaphore>,
     /// Ceiling on producing a response head. See [`ServeHandle::watchdog`].
     timeout: Duration,
     /// How long a call may run after its head is out. See `supervise`.
@@ -369,6 +408,7 @@ impl ServeHandle {
             shape,
             guest: Arc::new(guest),
             anonymous: Arc::new(tokio::sync::Mutex::new(())),
+            instances: Arc::new(tokio::sync::Semaphore::new(MAX_REQUEST_INSTANCES)),
             timeout: DEFAULT_REQUEST_TIMEOUT,
             max_interaction: DEFAULT_MAX_INTERACTION,
             tenancy: None,
@@ -432,7 +472,7 @@ impl ServeHandle {
     ) -> Result<Vec<u8>> {
         let work = async {
             let state = self.tenant_state(job.tenant).await?;
-            let mut store = Store::new(self.background_pre.engine(), state);
+            let mut store = crate::state::new_store(self.background_pre.engine(), state);
             // Yield every tick, even in CPU-only loops, so the wall deadline
             // can cancel both guest code and async host calls.
             store.set_epoch_deadline(1);
@@ -471,12 +511,26 @@ impl ServeHandle {
             .context("background task deadline exceeded")
             .and_then(|outcome| outcome);
         // Whatever the guest wrote reaches the anchor before its outcome is recorded or anyone
-        // is woken, failed attempts included: they may have written too.
-        self.guest
-            .zfs()
-            .anchor_tenant(job.tenant)
-            .await
-            .context("anchoring a task's writes")?;
+        // is woken, failed attempts included: they may have written too. The anchor has a
+        // budget of its own, separate from the run's: a run that failed or timed out still
+        // anchors. Past it, this attempt is given up (and redelivered) while the anchor itself
+        // carries on in its own task; until it resolves the tenant's turn is refused
+        // (`turn`, `in_tenant`), so nothing writes under it and no second one piles up.
+        let anchored = tokio::time::timeout(
+            TASK_ANCHOR_TIMEOUT,
+            self.guest.zfs().anchor_tenant(job.tenant),
+        )
+        .await
+        .context(
+            "anchoring a task's writes did not finish in time; the tenant is held until it does",
+        )
+        .and_then(|anchored| anchored.context("anchoring a task's writes"));
+        if anchored.is_err() {
+            // A wake announces writes; these are not anchored, so nothing is announced. The
+            // attempt is recorded as failed either way, and the next one stages its own.
+            self.drop_wakes(job.tenant);
+        }
+        anchored?;
         outcome
     }
 
@@ -565,11 +619,29 @@ impl ServeHandle {
         // header can be made trustworthy.
         apply_tenant(tenant, &mut req);
 
+        // What a `wasi:http` guest may be handed as a body. A size declared
+        // over the cap is refused here, before any lock or instance exists; the
+        // rest is cut off as it streams. An rpc guest's messages are capped one
+        // by one instead, so its body is not.
+        let cap = match &self.shape {
+            GuestShape::Http(_) => Some(MAX_BUFFERED_BODY),
+            GuestShape::Rpc(_) => None,
+        };
+        if cap.is_some_and(|cap| req.body().size_hint().lower() > cap) {
+            return Ok(refused(
+                hyper::StatusCode::PAYLOAD_TOO_LARGE,
+                "request body too large",
+            ));
+        }
+        let req = req.map(|body| Capped::new(body, cap));
+
         // Concurrency is per tenant, and the lock that enforces it is taken
         // inside each arm — the per-tenant mutex for an identified caller, one
-        // shared lock for the rest. There is no global ceiling: two tenants
-        // have nothing to queue on, which is the whole point of giving them
-        // separate directories and separate instances.
+        // shared lock for the rest. Two tenants have nothing to queue on, which
+        // is the whole point of giving them separate directories and separate
+        // instances; the one ceiling over them all is on instances alive at
+        // once (`MAX_REQUEST_INSTANCES`), taken after the lock so a tenant's
+        // queue holds no instance.
         //
         // Either lock is held until the guest task finishes, body included, so
         // a tenant's second request waits for its first to be genuinely done
@@ -612,6 +684,17 @@ impl ServeHandle {
         let checkout = tenancy.pool.checkout(&tenant_id);
         // Owned, so it can move into the task below and outlive this function.
         let guard = checkout.slot().lock().clone().lock_owned().await;
+        // Holding the turn and still seeing an anchor in flight means a task's
+        // anchor outlived its waiter: nothing writes under it until it resolves.
+        if self.guest.zfs().anchor_in_flight(tenant_id) {
+            return Ok(refused(
+                hyper::StatusCode::SERVICE_UNAVAILABLE,
+                "busy: this tenant's last writes are still being anchored",
+            ));
+        }
+        let Some(permit) = self.instance_permit().await else {
+            return Ok(busy());
+        };
 
         // Attached when the token was granted, with the key its owner sent:
         // a release reaches no tenant's data any other way.
@@ -663,6 +746,7 @@ impl ServeHandle {
             // trapped or aborted.
             let _guard = guard;
             let _checkout = checkout;
+            let _permit = permit;
             let mut instance = instance;
             let result = call.run(&mut instance.store).await;
             if result.is_err() {
@@ -695,11 +779,21 @@ impl ServeHandle {
         self.guest.new_state(Some(&dir))
     }
 
+    /// A place among the request instances alive at once, or `None` once a
+    /// request has waited `INSTANCE_WAIT` for one: refused as busy, not queued
+    /// without end.
+    async fn instance_permit(&self) -> Option<tokio::sync::OwnedSemaphorePermit> {
+        tokio::time::timeout(INSTANCE_WAIT, self.instances.clone().acquire_owned())
+            .await
+            .ok()?
+            .ok()
+    }
+
     /// A store whose guest sees `dir` as `/`, watched by the epoch.
     ///
     /// Every tenant request gets one, used for that call and dropped with it.
     fn store_for(&self, dir: &std::path::Path) -> Result<GuestInstance> {
-        let mut store = Store::new(
+        let mut store = crate::state::new_store(
             self.background_pre.engine(),
             self.guest.new_state(Some(dir))?,
         );
@@ -796,6 +890,9 @@ impl ServeHandle {
         // and building one per waiting request is the exhaustion this prevents.
         let head = req.method() == hyper::Method::HEAD;
         let anonymous = self.anonymous.clone().lock_owned().await;
+        let Some(permit) = self.instance_permit().await else {
+            return Ok(busy());
+        };
 
         // One shared pool, keyed by this release, and only its `data`
         // dataset: never anything that would hand an unauthenticated guest a
@@ -819,6 +916,7 @@ impl ServeHandle {
         // it is held for the whole call rather than released at the head.
         let task = tokio::task::spawn(async move {
             let _anonymous = anonymous;
+            let _permit = permit;
             let mut store = store;
             let result = call.run(&mut store).await;
             let anchored = zfs.anchor_tenant(ANONYMOUS).await;
@@ -844,7 +942,8 @@ impl ServeHandle {
     /// which is nothing new: [`ServeHandle::in_fresh_instance`] runs it on
     /// every request already.
     pub async fn verify_instantiates(&self) -> Result<()> {
-        let mut store = Store::new(self.background_pre.engine(), self.guest.new_state(None)?);
+        let mut store =
+            crate::state::new_store(self.background_pre.engine(), self.guest.new_state(None)?);
         // A deadline of its own, or a guest that hangs in `start` would hang
         // the boot rather than failing it.
         store.set_epoch_deadline(self.watchdog());
@@ -856,6 +955,11 @@ impl ServeHandle {
             .map_err(|e| anyhow::anyhow!(e.to_string()))
             .context("instantiating the guest")?;
         if self.tasks.is_some() {
+            // A store of its own: the memory ceiling is per store, and at run
+            // time a task's instance has the whole of it, as this one must.
+            let mut store =
+                crate::state::new_store(self.background_pre.engine(), self.guest.new_state(None)?);
+            store.set_epoch_deadline(self.watchdog());
             let instance = self.background_pre.instantiate_async(&mut store).await?;
             instance
                 .get_typed_func::<(String, Vec<u8>), (std::result::Result<Vec<u8>, String>,)>(
@@ -865,9 +969,9 @@ impl ServeHandle {
                 .context("background tasks require the run-task export")?;
         }
         Ok(())
-        // The store and the instance drop here. Nothing is kept: an instance
-        // that outlived this call would be an instance two requests could
-        // share, which is the whole thing this design refuses.
+        // The stores and their instances drop here. Nothing is kept: an
+        // instance that outlived this call would be an instance two requests
+        // could share, which is the whole thing this design refuses.
     }
 }
 
@@ -883,6 +987,11 @@ impl crate::tasks::Runner for ServeHandle {
     fn turn(&self, tenant: [u8; 16]) -> Option<Box<dyn Send>> {
         let checkout = self.tenancy.as_ref()?.pool.checkout(&tenant);
         let guard = checkout.slot().lock().clone().try_lock_owned().ok()?;
+        // The turn is free but an anchor is still in flight: a previous attempt's, past its
+        // waiter's deadline. Busy, so the delivery is released and nothing runs under it.
+        if self.guest.zfs().anchor_in_flight(tenant) {
+            return None;
+        }
         Some(Box::new(TenantTurn {
             _guard: guard,
             _checkout: checkout,
@@ -1044,8 +1153,10 @@ use crate::tenant::ANONYMOUS;
 /// A response that may not have a body — to a HEAD, or a 1xx, 204 or 304 —
 /// is held whole too. hyper never polls a body it may not send, so streamed
 /// it would be complete the moment its head went out.
-// ponytail: a sized body is buffered in memory; hold back just its last frame
-// if a guest ever serves large sized downloads.
+///
+/// What is held is bounded by `MAX_BUFFERED_BODY`: a sized response past it
+/// is answered with a 502 instead, declared or found out while collecting. A
+/// guest that serves large downloads streams them (no `Content-Length`).
 async fn after_anchor(
     response: hyper::Response<HyperOutgoingBody>,
     anchored: tokio::sync::oneshot::Receiver<Result<()>>,
@@ -1072,10 +1183,41 @@ async fn after_anchor(
         }));
     }
     let (parts, body) = response.into_parts();
-    let body = http_body_util::BodyExt::collect(body)
+    let body = if bodiless {
+        // hyper sends none of it, whatever the guest wrote, so none of it is
+        // kept: read to the end (the guest may still be writing to its disk
+        // meanwhile) and let each frame go.
+        let mut body = body;
+        while let Some(frame) = http_body_util::BodyExt::frame(&mut body).await {
+            frame.map_err(|e| anyhow::anyhow!("{e:?}"))?;
+        }
+        bytes::Bytes::new()
+    } else {
+        // Sized, so `Content-Length` is there: a size the runtime will not
+        // hold is refused before a byte is collected, and a header that lied
+        // is found out by the limit.
+        let too_large = || refused(hyper::StatusCode::BAD_GATEWAY, "response too large to hold");
+        let declared = parts
+            .headers
+            .get(hyper::header::CONTENT_LENGTH)
+            .and_then(|v| v.to_str().ok())
+            .and_then(|v| v.parse::<u64>().ok());
+        if !declared.is_some_and(|n| n <= MAX_BUFFERED_BODY) {
+            return Ok(too_large());
+        }
+        let body =
+            http_body_util::BodyExt::map_err(body, |e| std::io::Error::other(format!("{e:?}")));
+        match http_body_util::BodyExt::collect(http_body_util::Limited::new(
+            body,
+            MAX_BUFFERED_BODY as usize,
+        ))
         .await
-        .map_err(|e| anyhow::anyhow!("{e:?}"))?
-        .to_bytes();
+        {
+            Ok(collected) => collected.to_bytes(),
+            Err(e) if e.is::<http_body_util::LengthLimitError>() => return Ok(too_large()),
+            Err(e) => return Err(anyhow::anyhow!("{e:?}")),
+        }
+    };
     anchored
         .await
         .context("the guest's call ended before its writes were anchored")??;
@@ -1179,6 +1321,79 @@ fn refused(status: hyper::StatusCode, detail: &str) -> hyper::Response<HyperOutg
         .expect("response is well formed")
 }
 
+/// Every request instance is in use and none came free in time.
+fn busy() -> hyper::Response<HyperOutgoingBody> {
+    refused(
+        hyper::StatusCode::SERVICE_UNAVAILABLE,
+        "busy: every guest instance is in use",
+    )
+}
+
+type BodyErrorCode = wasmtime_wasi_http::p2::bindings::http::types::ErrorCode;
+
+/// A request body cut off past `remaining` bytes: the guest's read of it fails
+/// with `HttpRequestBodySize` naming the cap. `None` caps nothing (an rpc
+/// guest's messages are capped one by one). Policy, so not [`Counting`]'s job.
+struct Capped<B> {
+    inner: B,
+    remaining: Option<u64>,
+    cap: u64,
+}
+
+impl<B> Capped<B> {
+    fn new(inner: B, cap: Option<u64>) -> Self {
+        Capped {
+            inner,
+            remaining: cap,
+            cap: cap.unwrap_or(0),
+        }
+    }
+}
+
+impl<B> hyper::body::Body for Capped<B>
+where
+    B: hyper::body::Body<Data = bytes::Bytes> + Unpin,
+    B::Error: Into<BodyErrorCode>,
+{
+    type Data = bytes::Bytes;
+    type Error = BodyErrorCode;
+
+    fn poll_frame(
+        self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<std::result::Result<hyper::body::Frame<Self::Data>, Self::Error>>>
+    {
+        use std::task::Poll;
+        let this = self.get_mut();
+        match std::pin::Pin::new(&mut this.inner).poll_frame(cx) {
+            Poll::Ready(Some(Ok(frame))) => {
+                if let (Some(remaining), Some(data)) = (this.remaining.as_mut(), frame.data_ref()) {
+                    match remaining.checked_sub(data.len() as u64) {
+                        Some(left) => *remaining = left,
+                        None => {
+                            return Poll::Ready(Some(Err(BodyErrorCode::HttpRequestBodySize(
+                                Some(this.cap),
+                            ))))
+                        }
+                    }
+                }
+                Poll::Ready(Some(Ok(frame)))
+            }
+            Poll::Ready(Some(Err(e))) => Poll::Ready(Some(Err(e.into()))),
+            Poll::Ready(None) => Poll::Ready(None),
+            Poll::Pending => Poll::Pending,
+        }
+    }
+
+    fn is_end_stream(&self) -> bool {
+        self.inner.is_end_stream()
+    }
+
+    fn size_hint(&self) -> hyper::body::SizeHint {
+        self.inner.size_hint()
+    }
+}
+
 /// Serve one connection, whatever it is wrapped in.
 ///
 /// Generic over the stream so the two arms above — TLS and plaintext — share one
@@ -1223,16 +1438,37 @@ where
         scheme,
     } = routes;
     let certificate = certificate.map(Arc::new);
+    // The `/auth/*` calls this connection may have in flight at once. They are
+    // open to anyone, attested (a document each, four at a time for the whole
+    // enclave) and would otherwise ride 200 h2 streams abreast.
+    let auth_in_flight = Arc::new(tokio::sync::Semaphore::new(
+        MAX_AUTH_IN_FLIGHT_PER_CONNECTION,
+    ));
     let service = hyper::service::service_fn(move |req: hyper::Request<hyper::body::Incoming>| {
         let guest = guest.clone();
         let auth = auth.clone();
         let gate = gate.clone();
         let attestor = attestor.clone();
         let certificate = certificate.clone();
+        let auth_in_flight = auth_in_flight.clone();
         // Cloned per request because the closure is `Fn` — it runs again for
         // every request on a kept-alive connection.
         let scheme = scheme.clone();
         async move {
+            let _auth_permit =
+                if auth.is_some() && req.uri().path().starts_with(crate::auth::AUTH_PREFIX) {
+                    match auth_in_flight.try_acquire_owned() {
+                        Ok(permit) => Some(permit),
+                        Err(_) => {
+                            return Ok::<_, anyhow::Error>(refused(
+                                hyper::StatusCode::SERVICE_UNAVAILABLE,
+                                "too many auth calls in flight on this connection; try again",
+                            ));
+                        }
+                    }
+                } else {
+                    None
+                };
             // A nonce on the options calls, the only ones whose answers carry
             // a document (`ATTESTED_CALLS`); no other call takes one. Checked
             // before the route runs, so a call refused for it leaves no
@@ -1340,7 +1576,9 @@ where
         .http2()
         .timer(hyper_util::rt::TokioTimer::new())
         .keep_alive_interval(Some(Duration::from_secs(30)))
-        .keep_alive_timeout(Duration::from_secs(20));
+        .keep_alive_timeout(Duration::from_secs(20))
+        // One client's one connection: a phone does one thing at a time.
+        .max_concurrent_streams(MAX_H2_STREAMS);
     builder.serve_connection(TokioIo::new(io), service).await
 }
 
@@ -1361,6 +1599,21 @@ async fn route(
         {
             let method = req.method().clone();
             let path = req.uri().path().to_string();
+
+            // Liveness, with or without a gate, and never attested: the strip
+            // below removes any document from a `false`. Nothing else under
+            // `/enclave/` exists, so the rest of that prefix meets the gate.
+            if path == HEALTH_PATH
+                && (method == hyper::Method::GET || method == hyper::Method::HEAD)
+            {
+                let response = hyper::Response::builder()
+                    .status(hyper::StatusCode::OK)
+                    .header("content-type", "text/plain")
+                    .header("cache-control", "no-store")
+                    .body(full(bytes::Bytes::from_static(b"ok\n")))
+                    .expect("response is well formed");
+                return Ok((response, false));
+            }
 
             // `/auth/` is checked first and is not forwardable: a guest able
             // to answer there could hand out its own tokens, which is the same
@@ -1474,8 +1727,8 @@ async fn route(
     }
 }
 
-/// The accept loop: TLS if configured, `/enclave/*` to the runtime, the rest
-/// to the guest.
+/// The accept loop: TLS if configured, `/enclave/health` and `/auth/*` to the
+/// runtime, the rest to the guest.
 ///
 /// Nothing about the guest changes between the plaintext and TLS paths, which
 /// is why dispatch lives in [`ServeHandle`] and this only decides what wraps
@@ -1833,6 +2086,97 @@ mod concurrency_tests {
             let _ = finish.await;
             Ok(())
         })
+    }
+
+    fn infallible(body: http_body_util::Full<bytes::Bytes>) -> HyperOutgoingBody {
+        use http_body_util::BodyExt;
+        body.map_err(|e: std::convert::Infallible| match e {})
+            .boxed_unsync()
+    }
+
+    /// A body past its cap ends with the error a `wasi:http` guest reads as
+    /// "the request body was too large", naming the cap; within it, untouched.
+    #[tokio::test]
+    async fn a_capped_body_ends_with_http_request_body_size() {
+        use http_body_util::BodyExt;
+        let bytes = bytes::Bytes::from(vec![7u8; 32]);
+        let over = Capped::new(
+            infallible(http_body_util::Full::new(bytes.clone())),
+            Some(10),
+        );
+        match over.collect().await {
+            Err(BodyErrorCode::HttpRequestBodySize(Some(10))) => {}
+            other => panic!("expected the body-size error, got {other:?}"),
+        }
+        let within = Capped::new(
+            infallible(http_body_util::Full::new(bytes.clone())),
+            Some(32),
+        );
+        assert_eq!(within.collect().await.unwrap().to_bytes(), bytes);
+        let uncapped = Capped::new(infallible(http_body_util::Full::new(bytes.clone())), None);
+        assert_eq!(uncapped.collect().await.unwrap().to_bytes(), bytes);
+    }
+
+    fn anchored_ok() -> oneshot::Receiver<Result<()>> {
+        let (tx, rx) = oneshot::channel();
+        let _ = tx.send(Ok(()));
+        rx
+    }
+
+    /// A sized response the runtime will not hold is a 502, whether its
+    /// `Content-Length` says so or lies low and the bytes say so.
+    #[tokio::test]
+    async fn a_sized_response_over_the_cap_is_refused() {
+        let declared = hyper::Response::builder()
+            .header(
+                hyper::header::CONTENT_LENGTH,
+                (MAX_BUFFERED_BODY + 1).to_string(),
+            )
+            .body(infallible(http_body_util::Full::new(
+                bytes::Bytes::from_static(b"tiny"),
+            )))
+            .unwrap();
+        let response = after_anchor(declared, anchored_ok(), false).await.unwrap();
+        assert_eq!(response.status(), hyper::StatusCode::BAD_GATEWAY);
+
+        let lying = hyper::Response::builder()
+            .header(hyper::header::CONTENT_LENGTH, "4")
+            .body(infallible(http_body_util::Full::new(bytes::Bytes::from(
+                vec![0u8; MAX_BUFFERED_BODY as usize + 1],
+            ))))
+            .unwrap();
+        let response = after_anchor(lying, anchored_ok(), false).await.unwrap();
+        assert_eq!(response.status(), hyper::StatusCode::BAD_GATEWAY);
+
+        let fine = hyper::Response::builder()
+            .header(hyper::header::CONTENT_LENGTH, "4")
+            .body(infallible(http_body_util::Full::new(
+                bytes::Bytes::from_static(b"tiny"),
+            )))
+            .unwrap();
+        let response = after_anchor(fine, anchored_ok(), false).await.unwrap();
+        assert_eq!(response.status(), hyper::StatusCode::OK);
+    }
+
+    /// Bodiless answers never carried a `Content-Length` and still take the
+    /// held path: a HEAD is a 200, not a 502.
+    #[tokio::test]
+    async fn a_head_response_without_content_length_is_not_a_502() {
+        let head_answer = hyper::Response::builder()
+            .body(infallible(http_body_util::Full::new(bytes::Bytes::new())))
+            .unwrap();
+        let response = after_anchor(head_answer, anchored_ok(), true)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), hyper::StatusCode::OK);
+        let no_content = hyper::Response::builder()
+            .status(hyper::StatusCode::NO_CONTENT)
+            .body(infallible(http_body_util::Full::new(bytes::Bytes::new())))
+            .unwrap();
+        let response = after_anchor(no_content, anchored_ok(), false)
+            .await
+            .unwrap();
+        assert_eq!(response.status(), hyper::StatusCode::NO_CONTENT);
     }
 
     /// The property the whole design rests on: a tenant's second request waits

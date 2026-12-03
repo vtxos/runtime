@@ -249,6 +249,16 @@ pub trait Backend: Send + Sync + std::fmt::Debug + 'static {
     /// Needs `s3:ListBucketVersions` in addition to `s3:GetObject`.
     async fn get_retained_blob(&self, key: &str) -> StoreResult<GetBlobOutput>;
 
+    /// The smallest key under `prefix` that sorts after `after` and still has
+    /// a version that is not a delete marker, or `None`.
+    ///
+    /// Object Lock keeps a version only until its retention lapses; after
+    /// that, whoever may delete versions can remove one outright, and a chain
+    /// found by probing single keys could be resumed below a member that
+    /// survives higher up. This is the one listing that proves nothing does.
+    /// Same `ListObjectVersions` right as [`Self::get_retained_blob`].
+    async fn next_retained_key(&self, prefix: &str, after: &str) -> StoreResult<Option<String>>;
+
     async fn put_blob(&self, input: PutBlobInput) -> StoreResult<BlobMeta>;
 
     /// Atomic create. Returns [`crate::store::error::StoreError::AlreadyExists`] if the

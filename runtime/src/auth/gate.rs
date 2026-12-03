@@ -285,8 +285,9 @@ mod tests {
             Denied::UnknownTenant,
             Denied::Signature,
             Denied::Proof,
-            Denied::Challenge(ChallengeError::Unknown),
+            Denied::Challenge(ChallengeError::Invalid),
             Denied::Challenge(ChallengeError::Expired),
+            Denied::Challenge(ChallengeError::Used),
         ];
         for denied in &all {
             assert_eq!(

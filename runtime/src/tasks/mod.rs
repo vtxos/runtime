@@ -55,6 +55,9 @@ pub use aws::TasksConfig;
 
 const MAX_PAYLOAD: usize = 64 * 1024;
 const MAX_ATTEMPTS: u32 = 5;
+/// How many of a task's newest occurrences a park sweeps for waiting rows to fold. Normally one
+/// waiting row and a few folded ones are there; more only when parks of distinct occurrences race.
+const PARK_SWEEP: usize = 8;
 /// Recurring tasks repeat in whole minutes: the smallest rate EventBridge Scheduler has.
 const MINUTE_MS: u64 = 60_000;
 /// The last time a task can name, 9999-12-31T23:59:59Z: the last whole second RFC 3339 can
@@ -887,9 +890,29 @@ impl TaskQueue {
         Ok(())
     }
 
-    /// An occurrence came due while its tenant could not be opened: keep it until it can.
+    /// An occurrence came due while its tenant could not be opened: keep it until it can. One row
+    /// per live task, the latest occurrence standing in for the earlier ones. A message naming no
+    /// live task of its generation is kept nowhere: the parent can write the queue, and that must
+    /// not let it grow this table.
     async fn park(&self, message: &Message, body: &str) -> Result<()> {
-        if self
+        // Live as `verify` has it: a task being cancelled is not one to keep work for.
+        let live = self
+            .table
+            .task(message.tenant, &message.id)
+            .await?
+            .is_some_and(|t| {
+                t.generation == message.generation
+                    && !t.state.terminal()
+                    && t.state != TaskState::Cancelling
+            });
+        if !live {
+            tracing::debug!(tenant = %hex::encode(message.tenant), task = %message.id,
+                "a delivery for no live task of its generation; not kept");
+            return Ok(());
+        }
+        // The row, written if absent. A redelivery (this park failed partway) finds it and goes
+        // on to the sweep below, which is what it still owes.
+        let existing = self
             .table
             .run(
                 message.tenant,
@@ -897,28 +920,57 @@ impl TaskQueue {
                 message.generation,
                 message.scheduled,
             )
-            .await?
-            .is_some()
-        {
-            return Ok(());
-        }
-        let run = RunRecord {
-            tenant: message.tenant,
-            id: message.id.clone(),
-            generation: message.generation,
-            occurrence: message.scheduled,
-            state: RunState::WaitingForOwner,
-            attempts: 0,
-            lease_until: 0,
-            result: Vec::new(),
-            error: None,
-            message: body.to_string(),
-            updated_at: self.now(),
-            version: 1,
+            .await?;
+        let run = match existing {
+            Some(run) => run,
+            None => {
+                let run = RunRecord {
+                    tenant: message.tenant,
+                    id: message.id.clone(),
+                    generation: message.generation,
+                    occurrence: message.scheduled,
+                    state: RunState::WaitingForOwner,
+                    attempts: 0,
+                    lease_until: 0,
+                    result: Vec::new(),
+                    error: None,
+                    message: body.to_string(),
+                    updated_at: self.now(),
+                    version: 1,
+                };
+                if self.table.put_run(&run, None).await? {
+                    tracing::info!(tenant = %hex::encode(message.tenant), task = %message.id,
+                        "a task came due before its owner signed in to this release; it waits for them");
+                }
+                run
+            }
         };
-        if self.table.put_run(&run, None).await? {
-            tracing::info!(tenant = %hex::encode(message.tenant), task = %message.id,
-                "a task came due before its owner signed in to this release; it waits for them");
+        // Of this task's waiting rows, this one included, only the latest occurrence stays; the
+        // rest fold into it. Done after the write, so two parks racing each other and a stale
+        // redelivery of an earlier occurrence end the same way, whichever order they ran in. Only
+        // the task's newest few rows are read, not the tenant's history: the newest is always
+        // among them, so `latest` is the true latest, and each park folds its own row itself,
+        // whether the window showed it or not.
+        let recent = self
+            .table
+            .recent_runs(message.tenant, &message.id, message.generation, PARK_SWEEP)
+            .await?;
+        let latest = recent
+            .iter()
+            .map(|r| r.occurrence)
+            .max()
+            .unwrap_or(0)
+            .max(run.occurrence);
+        for row in recent {
+            if row.occurrence != run.occurrence
+                && row.state == RunState::WaitingForOwner
+                && row.occurrence < latest
+            {
+                self.skip(row).await?;
+            }
+        }
+        if run.state == RunState::WaitingForOwner && run.occurrence < latest {
+            self.skip(run).await?;
         }
         Ok(())
     }

@@ -38,10 +38,11 @@
 
       inherit (pkgs) lib;
 
-      # Honours rust-toolchain.toml, plus the wasm target for the guest.
-      rustToolchain = pkgs.rust-bin.stable.latest.default.override {
-        targets = [ "wasm32-wasip2" "x86_64-unknown-linux-musl" ];
-      };
+      # Honours rust-toolchain.toml: the exact release CI tests with, and its
+      # targets (wasm32-wasip2 for the guest, musl for nsm-selftest). The image
+      # is built by the compiler the tests ran under, and moving the release is
+      # one edit in one file.
+      rustToolchain = pkgs.rust-bin.fromRustupToolchainFile ./rust-toolchain.toml;
       craneLib = (crane.mkLib pkgs).overrideToolchain rustToolchain;
 
       # `cleanCargoSource` drops everything that is not Rust. Two things here
@@ -466,6 +467,12 @@
 
       packages.${system} = {
         inherit enclave-runtime guest-http guest-release nsm-selftest nitro-attest eif-build blobs;
+
+        # The enclave kernel built from source, with the ZFS module: the image's
+        # other input that carries code. Exposed so the release workflow can
+        # rebuild it on its own and compare (`nix build .#kernel-zfs --rebuild`).
+        kernel-zfs = kernelZfs.kernel;
+        zfs-kmod = kernelZfs.zfsKmod;
 
         # Both ends of the vsock from one package: `make build` emits gvproxy
         # for the parent and gvforwarder for the enclave, so they cannot drift.

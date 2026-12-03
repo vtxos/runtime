@@ -1,0 +1,76 @@
+# cargo-deny, run by scripts/ci-check.sh: known advisories, licences and where
+# dependencies come from, for the root workspace. The example guests and the
+# React Native client (clients/react-native/rust) have their own lock files and
+# are not covered here.
+
+[graph]
+all-features = false
+
+[advisories]
+version = 2
+yanked = "deny"
+# An advisory accepted knowingly goes here, with its id and the reason, never silently.
+# Accepted 2026-12-03, for the time it takes two upgrades that are their own changes:
+# wasmtime 44.0.3 -> >= 50.0.3 (docs/PRODUCTION_READINESS.md R11) and k256 0.13 -> 0.14
+# (R12). Both are blockers before mainnet; the entries go when the upgrades land.
+ignore = [
+  # wasmtime
+  { id = "RUSTSEC-2026-0222", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.10, 49.0.7 or 50.0.3 (R11, before mainnet)" },
+  { id = "RUSTSEC-2026-0269", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.10, 49.0.7 or 50.0.3 (R11, before mainnet)" },
+  { id = "RUSTSEC-2026-0316", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.10, 49.0.7 or 50.0.3 (R11, before mainnet)" },
+  { id = "RUSTSEC-2026-0327", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.10, 49.0.7 or 50.0.3 (R11, before mainnet)" },
+  { id = "RUSTSEC-2026-0359", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.10, 49.0.7 or 50.0.3 (R11, before mainnet)" },
+  { id = "RUSTSEC-2026-0362", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.10, 49.0.7 or 50.0.3 (R11, before mainnet)" },
+  { id = "RUSTSEC-2026-0363", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.10, 49.0.7 or 50.0.3 (R11, before mainnet)" },
+  { id = "RUSTSEC-2026-0379", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.10, 49.0.7 or 50.0.3 (R11, before mainnet)" },
+  { id = "RUSTSEC-2026-0424", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.10, 49.0.7 or 50.0.3 (R11, before mainnet)" },
+  { id = "RUSTSEC-2026-0566", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.10, 49.0.7 or 50.0.3 (R11, before mainnet)" },
+  { id = "RUSTSEC-2026-0567", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.10, 49.0.7 or 50.0.3 (R11, before mainnet)" },
+  { id = "RUSTSEC-2026-0569", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.10, 49.0.7 or 50.0.3 (R11, before mainnet)" },
+  { id = "RUSTSEC-2026-0571", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.10, 49.0.7 or 50.0.3 (R11, before mainnet)" },
+  # wasmtime-wasi
+  { id = "RUSTSEC-2026-0188", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.10, 49.0.7 or 50.0.3 (R11, before mainnet)" },
+  { id = "RUSTSEC-2026-0314", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.10, 49.0.7 or 50.0.3 (R11, before mainnet)" },
+  { id = "RUSTSEC-2026-0321", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.10, 49.0.7 or 50.0.3 (R11, before mainnet)" },
+  { id = "RUSTSEC-2026-0322", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.10, 49.0.7 or 50.0.3 (R11, before mainnet)" },
+  { id = "RUSTSEC-2026-0323", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.10, 49.0.7 or 50.0.3 (R11, before mainnet)" },
+  { id = "RUSTSEC-2026-0352", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.10, 49.0.7 or 50.0.3 (R11, before mainnet)" },
+  { id = "RUSTSEC-2026-0587", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.10, 49.0.7 or 50.0.3 (R11, before mainnet)" },
+  # wasmtime-wasi-http
+  { id = "RUSTSEC-2026-0313", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.10, 49.0.7 or 50.0.3 (R11, before mainnet)" },
+  { id = "RUSTSEC-2026-0350", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.10, 49.0.7 or 50.0.3 (R11, before mainnet)" },
+  { id = "RUSTSEC-2026-0376", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.10, 49.0.7 or 50.0.3 (R11, before mainnet)" },
+  { id = "RUSTSEC-2026-0421", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.10, 49.0.7 or 50.0.3 (R11, before mainnet)" },
+  # crypto-bigint 0.5, under k256 0.13: timing variability in constant-time arithmetic
+  { id = "RUSTSEC-2026-0387", reason = "needs k256 0.14 / elliptic-curve 0.14 in threshold and enclave-auth (R12, before mainnet)" },
+]
+
+[licenses]
+version = 2
+# Permissive licences only. Anything else fails the gate and is decided on,
+# never waved through: add it here with a comment, or replace the crate.
+allow = [
+  "MIT",
+  "Apache-2.0",
+  "Apache-2.0 WITH LLVM-exception",
+  "BSD-2-Clause",
+  "BSD-3-Clause",
+  "ISC",
+  "Zlib",
+  "0BSD",
+  "BSL-1.0",
+  "CC0-1.0",
+  "Unicode-3.0",
+  "CDLA-Permissive-2.0",
+  # minicbor, under aws-smithy-cbor: permissive, OSI approved.
+  "BlueOak-1.0.0",
+]
+confidence-threshold = 0.8
+
+[bans]
+multiple-versions = "allow"
+wildcards = "allow"
+
+[sources]
+unknown-registry = "deny"
+unknown-git = "deny"

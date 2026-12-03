@@ -25,7 +25,8 @@ pub struct WalletCommitment {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RegisterOptionsResponse {
-    /// Base64url, 16 bytes: single use, good for five minutes.
+    /// Base64url, 56 bytes: an opaque ticket for this registration, good for five minutes and
+    /// spent by the `register/verify` that verifies. Sent back as received, and signed whole.
     pub registration_id: String,
     pub dkg: RuntimeDeal,
 }
@@ -58,10 +59,13 @@ pub struct RegisterVerifyRequest {
     pub ecdh: WirePartial,
 }
 
-/// The share the wallet deals the runtime, `f_w(id_c)`, as threshold's JSON.
+/// The wallet's round one again, as sent to `register/options` (the ticket binds it, and the
+/// runtime derives its polynomial from it a second time), and the share the wallet deals the
+/// runtime, `f_w(id_c)`, as threshold's JSON.
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WalletDeal {
+    pub round1_package: String,
     pub round2_package: String,
 }
 
@@ -95,15 +99,23 @@ pub struct RequestOptionsRequest {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RequestOptionsResponse {
-    /// Base64url, 16 bytes: single use, good for a minute.
+    /// Base64url, 56 bytes: an opaque ticket for this interaction, good for a minute and spent
+    /// by the `request/verify` that verifies. Sent back as received, and signed whole.
     pub challenge_id: String,
 }
 
-/// One sign-in, answering one challenge.
+/// One sign-in, answering one challenge. The interaction and the group key are sent again: the
+/// runtime kept nothing when it issued the ticket, and the ticket binds them.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct RequestVerifyRequest {
     pub challenge_id: String,
+    /// `X`, compressed and even-Y, hex: as sent to `request/options`.
+    pub group_key: String,
+    pub method: String,
+    pub path: String,
+    #[serde(default)]
+    pub query: Option<String>,
     /// Hex, 64 bytes: BIP-340 by the wallet's share over [`crate::approval::request`].
     pub signature: String,
     /// The wallet's ECDH partial, over the same message.

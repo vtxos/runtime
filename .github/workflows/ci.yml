@@ -35,6 +35,8 @@ jobs:
       - uses: ./.github/actions/rust
         with:
           shared-key: host
+      # For the dependency audit in ci-check.sh (deny.toml).
+      - uses: taiki-e/install-action@cargo-deny
       - run: scripts/ci-check.sh
 
   bench:
@@ -64,11 +66,13 @@ jobs:
           auto-push: ${{ github.ref == 'refs/heads/main' }}
           save-data-file: ${{ github.ref == 'refs/heads/main' }}
           # A shared runner's neighbours move these numbers more than most
-          # commits do, so a regression is reported and never fails the build.
-          # Tightening this is worth doing once there is enough history to know
-          # what the noise floor actually is.
+          # commits do, so a regression is reported in the job log and never
+          # fails the build. Not as a pull-request comment: posting one needs
+          # `pull-requests: write`, which this job does not have, and the
+          # failed post failed the job. Tightening the threshold is worth doing
+          # once there is enough history to know what the noise floor is.
           alert-threshold: "200%"
-          comment-on-alert: true
+          comment-on-alert: false
           fail-on-alert: false
 
   # There is deliberately no SQLite job. The runtime measures its guest into

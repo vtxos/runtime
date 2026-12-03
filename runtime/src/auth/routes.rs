@@ -38,16 +38,22 @@
 //! attested ([`ATTESTED_CALLS`]), then a verify call that does the work, on the
 //! certificate that answer named.
 //!
+//! The options calls keep nothing. Both ids are tickets ([`super::challenge`]):
+//! a MAC under this boot's key over what the call was for, which the verify
+//! call recomputes from what the client sends back. Anyone may ask for as many
+//! as they like, and the runtime is none the fuller for it; a ticket is spent
+//! only once an answer to it has verified.
+//!
 //! Every refusal of who is asking is the same `401`, carries no attestation,
 //! and costs the runtime no unsealing.
 
-use std::collections::HashMap;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
 use base64::Engine as _;
 use bytes::Bytes;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
 use threshold::dkg::{Round1Package, Round2Package};
 use threshold::point;
 
@@ -58,7 +64,7 @@ use enclave_auth::wire::{
 };
 
 use super::approval;
-use super::challenge::ChallengeStore;
+use super::challenge::{ChallengeError, ChallengeStore, TICKET_LEN};
 use super::gate::{Denied, Gate};
 use super::token::InteractionScope;
 use crate::signer::{seal_share, Keys};
@@ -75,12 +81,15 @@ pub const AUTH_PREFIX: &str = "/auth/";
 /// follows.
 pub const ATTESTED_CALLS: [&str; 2] = ["/auth/register/options", "/auth/request/options"];
 
-/// How long a half-finished registration is held.
+/// How long a registration ticket is good for: the whole DKG on the client's side.
 const REGISTRATION_TTL: Duration = Duration::from_secs(300);
-/// Half-finished registrations allowed at once.
-const MAX_REGISTRATIONS: usize = 64;
 /// Ceiling on an `/auth/*` request body.
 pub const MAX_BODY: usize = 16 * 1024;
+
+/// What a registration ticket binds: the wallet's round one, as sent.
+const REGISTRATION_BINDING: &[u8] = b"aegira/registration/v1";
+/// What a sign-in ticket binds: the tenant and the interaction.
+const CHALLENGE_BINDING: &[u8] = b"aegira/challenge/v1";
 
 type Body = wasmtime_wasi_http::p2::body::HyperOutgoingBody;
 
@@ -93,21 +102,10 @@ pub struct AuthResponse {
     pub attest: bool,
 }
 
-struct PendingRegistration {
-    /// What the runtime's polynomial for this registration is derived from.
-    handle: [u8; 16],
-    /// The wallet's round one, which `register/verify` finishes against.
-    wallet: Round1Package,
-    expires: Instant,
-}
-
 impl std::fmt::Debug for AuthEndpoints {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AuthEndpoints")
-            .field(
-                "pending_registrations",
-                &self.registrations.lock().map(|r| r.len()).unwrap_or(0),
-            )
+            .field("spent_tickets", &self.challenges.outstanding())
             .finish_non_exhaustive()
     }
 }
@@ -119,8 +117,8 @@ pub struct AuthEndpoints {
     keys: Arc<Keys>,
     zfs: Arc<Zfs>,
     entropy: Arc<dyn nitro_nsm::Nsm>,
+    /// Issues and spends the tickets both operations run on.
     challenges: ChallengeStore,
-    registrations: Mutex<HashMap<[u8; 16], PendingRegistration>>,
 }
 
 impl AuthEndpoints {
@@ -137,7 +135,6 @@ impl AuthEndpoints {
             zfs,
             entropy,
             challenges,
-            registrations: Mutex::new(HashMap::new()),
         }
     }
 
@@ -209,7 +206,8 @@ impl AuthEndpoints {
             Err(_) => return refuse(hyper::StatusCode::BAD_REQUEST, "malformed DKG package"),
         };
         // The wallet has committed; the runtime answers with its commitment and the share it
-        // deals, and keeps nothing secret: `register/verify` derives the same polynomial again.
+        // deals, and keeps nothing: `register/verify` derives the same polynomial again from
+        // the same package, which the client sends back with its ticket.
         let deal = match crate::signer::dkg::deal(master, &handle, &wallet) {
             Ok(deal) => deal,
             Err(e) => {
@@ -221,31 +219,20 @@ impl AuthEndpoints {
             }
         };
 
-        let Ok(id) = self.random_id() else {
+        let Ok(nonce) = self.random_id() else {
             return refuse(hyper::StatusCode::INTERNAL_SERVER_ERROR, "unavailable");
         };
-        {
-            let now = Instant::now();
-            let mut pending = self.registrations.lock().expect("registrations poisoned");
-            pending.retain(|_, p| p.expires > now);
-            if pending.len() >= MAX_REGISTRATIONS {
-                return refuse(hyper::StatusCode::SERVICE_UNAVAILABLE, "try again");
-            }
-            pending.insert(
-                id,
-                PendingRegistration {
-                    handle,
-                    wallet,
-                    expires: now + REGISTRATION_TTL,
-                },
-            );
-        }
+        let ticket = self.challenges.issue_for(
+            nonce,
+            REGISTRATION_TTL,
+            &registration_binding(&request.dkg.round1_package),
+        );
 
         AuthResponse {
             response: json(
                 hyper::StatusCode::OK,
                 &RegisterOptionsResponse {
-                    registration_id: b64(&id),
+                    registration_id: b64(&ticket),
                     dkg: RuntimeDeal {
                         round1_package: deal.package.to_json(),
                         round2_package: deal.dealt.to_json(),
@@ -260,8 +247,11 @@ impl AuthEndpoints {
         let Ok(request) = serde_json::from_slice::<RegisterVerifyRequest>(body) else {
             return refuse(hyper::StatusCode::BAD_REQUEST, "malformed request");
         };
-        let Some(id) = decode_id(&request.registration_id) else {
+        let Some(ticket) = decode_ticket(&request.registration_id) else {
             return refuse(hyper::StatusCode::BAD_REQUEST, "malformed registration id");
+        };
+        let Ok(wallet) = Round1Package::from_json(&request.dkg.round1_package) else {
+            return refuse(hyper::StatusCode::BAD_REQUEST, "malformed DKG package");
         };
         let Ok(from_wallet) = Round2Package::from_json(&request.dkg.round2_package) else {
             return refuse(hyper::StatusCode::BAD_REQUEST, "malformed DKG package");
@@ -273,14 +263,18 @@ impl AuthEndpoints {
             return refuse(hyper::StatusCode::BAD_REQUEST, "malformed ECDH partial");
         };
 
-        // Taken, not borrowed: an attempt that fails must not leave the registration open for
-        // another try.
-        let pending = {
-            let mut registrations = self.registrations.lock().expect("registrations poisoned");
-            registrations.remove(&id)
-        };
-        let Some(pending) = pending.filter(|p| p.expires > Instant::now()) else {
+        // The ticket this boot issued for exactly this package, within its time. Checked before
+        // anything is derived or read.
+        if let Err(e) = self
+            .challenges
+            .check(&ticket, &registration_binding(&request.dkg.round1_package))
+        {
+            tracing::debug!(reason = %e, "refused a registration ticket");
             return refuse(hyper::StatusCode::FORBIDDEN, "registration expired");
+        }
+        let handle = match crate::signer::dkg::wallet_id(&wallet) {
+            Ok(id) => crate::signer::dkg::handle(&id),
+            Err(_) => return refuse(hyper::StatusCode::BAD_REQUEST, "malformed DKG package"),
         };
         let master = match self.master().await {
             Ok(master) => master,
@@ -288,12 +282,7 @@ impl AuthEndpoints {
         };
 
         // The key, in memory: nothing is kept until the wallet has shown it holds its half.
-        let key = match crate::signer::dkg::register(
-            master,
-            &pending.handle,
-            &pending.wallet,
-            &from_wallet,
-        ) {
+        let key = match crate::signer::dkg::register(master, &handle, &wallet, &from_wallet) {
             Ok(registered) => registered.key,
             Err(e) => {
                 tracing::info!(reason = %e, "refused a DKG package");
@@ -305,7 +294,8 @@ impl AuthEndpoints {
         };
         let group_key = key.group_key();
         let tenant = tenant_of(&group_key);
-        let message = approval::register(&id, &group_key, &key.wallet().serialize(), certificate);
+        let message =
+            approval::register(&ticket, &group_key, &key.wallet().serialize(), certificate);
 
         // The wallet finished its share: it signs with it, and makes its partial with it.
         if !threshold::auth::verify_schnorr_signature(
@@ -319,6 +309,13 @@ impl AuthEndpoints {
             Ok(pair) => pair,
             Err(_) => return self.denied(Denied::Proof),
         };
+        // Verified, so spent: the same answer again is refused, however it fared from here.
+        if let Err(e) = self.challenges.spend(&ticket) {
+            return match e {
+                ChallengeError::Full => refuse(hyper::StatusCode::SERVICE_UNAVAILABLE, "try again"),
+                _ => refuse(hyper::StatusCode::FORBIDDEN, "registration expired"),
+            };
+        }
 
         // Everything verified, so only the wallet's holder learns what follows. Revocation is for
         // good: the same wallet makes the same tenant, so it cannot register its way back.
@@ -396,7 +393,7 @@ impl AuthEndpoints {
     /// Unauthenticated by necessity: a client cannot sign until it has one, and checks the
     /// attestation before it does. Issued whatever key it names, so an answer here says nothing
     /// about which keys are tenants; a key that is not one fails at `request/verify`, like any
-    /// other refusal.
+    /// other refusal. Nothing is kept: the ticket itself says what it is for.
     async fn request_options(&self, body: &[u8]) -> AuthResponse {
         let Ok(request) = serde_json::from_slice::<RequestOptionsRequest>(body) else {
             return refuse(hyper::StatusCode::BAD_REQUEST, "malformed request");
@@ -404,24 +401,21 @@ impl AuthEndpoints {
         let Some(group_key) = hex_array::<33>(&request.group_key).filter(|k| k[0] == 0x02) else {
             return refuse(hyper::StatusCode::BAD_REQUEST, "malformed group key");
         };
-        let Ok(id) = self.random_id() else {
+        let Ok(nonce) = self.random_id() else {
             return refuse(hyper::StatusCode::INTERNAL_SERVER_ERROR, "unavailable");
         };
         let scope = InteractionScope::new(&request.method, &request.path, request.query.as_deref());
-        match self.challenges.issue(id, tenant_of(&group_key), scope) {
-            Ok(()) => AuthResponse {
-                response: json(
-                    hyper::StatusCode::OK,
-                    &RequestOptionsResponse {
-                        challenge_id: b64(&id),
-                    },
-                ),
-                attest: true,
-            },
-            Err(e) => {
-                tracing::warn!(error = %e, "issuing a challenge");
-                refuse(hyper::StatusCode::SERVICE_UNAVAILABLE, "try again")
-            }
+        let ticket = self
+            .challenges
+            .issue(nonce, &challenge_binding(&tenant_of(&group_key), &scope));
+        AuthResponse {
+            response: json(
+                hyper::StatusCode::OK,
+                &RequestOptionsResponse {
+                    challenge_id: b64(&ticket),
+                },
+            ),
+            attest: true,
         }
     }
 
@@ -435,8 +429,11 @@ impl AuthEndpoints {
         let Ok(request) = serde_json::from_slice::<RequestVerifyRequest>(body) else {
             return refuse(hyper::StatusCode::BAD_REQUEST, "malformed request");
         };
-        let Some(challenge_id) = decode_id(&request.challenge_id) else {
+        let Some(ticket) = decode_ticket(&request.challenge_id) else {
             return refuse(hyper::StatusCode::BAD_REQUEST, "malformed challenge id");
+        };
+        let Some(group_key) = hex_array::<33>(&request.group_key).filter(|k| k[0] == 0x02) else {
+            return refuse(hyper::StatusCode::BAD_REQUEST, "malformed group key");
         };
         let Some(signature) = hex_array::<64>(&request.signature) else {
             return refuse(hyper::StatusCode::BAD_REQUEST, "malformed signature");
@@ -445,12 +442,16 @@ impl AuthEndpoints {
             return refuse(hyper::StatusCode::BAD_REQUEST, "malformed ECDH partial");
         };
 
-        // Consumed whatever happens next: a challenge answered badly has been seen by whoever
-        // answered it, and a second attempt at the same one buys them only attempts.
-        let (tenant, scope) = match self.challenges.consume(&challenge_id) {
-            Ok(issued) => issued,
-            Err(e) => return self.denied(Denied::Challenge(e)),
-        };
+        // The ticket this boot issued for this tenant and this interaction, within its time:
+        // checked before the bucket is read. It is spent only once the answer verifies, below.
+        let tenant = tenant_of(&group_key);
+        let scope = InteractionScope::new(&request.method, &request.path, request.query.as_deref());
+        if let Err(e) = self
+            .challenges
+            .check(&ticket, &challenge_binding(&tenant, &scope))
+        {
+            return self.denied(Denied::Challenge(e));
+        }
 
         // Who is asking: a tenant on record, not revoked, whose wallet signed exactly this.
         let record = match self.zfs.registry().tenant(tenant).await {
@@ -471,7 +472,7 @@ impl AuthEndpoints {
         }
         let group_key = record.key.group_key;
         let message = approval::request(&approval::Request {
-            challenge_id: &challenge_id,
+            challenge_id: &ticket,
             group_key: &group_key,
             wallet: &record.key.wallet.identifier,
             certificate,
@@ -497,6 +498,15 @@ impl AuthEndpoints {
         };
         if partial.verify(&x, &wallet, &message).is_err() {
             return self.denied(Denied::Proof);
+        }
+        // Verified, so spent: a second copy of this answer finds it used.
+        match self.challenges.spend(&ticket) {
+            Ok(()) => {}
+            Err(ChallengeError::Full) => {
+                tracing::warn!("the spent-ticket set is full: too many sign-ins at once");
+                return refuse(hyper::StatusCode::SERVICE_UNAVAILABLE, "try again");
+            }
+            Err(e) => return self.denied(Denied::Challenge(e)),
         }
         let key = match self.keys.get(tenant).await {
             Ok(key) => key,
@@ -615,8 +625,37 @@ fn decode(text: &str) -> Option<Vec<u8>> {
         .ok()
 }
 
-fn decode_id(text: &str) -> Option<[u8; 16]> {
-    decode(text).and_then(|b| <[u8; 16]>::try_from(b.as_slice()).ok())
+fn decode_ticket(text: &str) -> Option<[u8; TICKET_LEN]> {
+    decode(text).and_then(|b| <[u8; TICKET_LEN]>::try_from(b.as_slice()).ok())
+}
+
+/// What a registration ticket is for: the wallet's round one, as sent, hashed.
+fn registration_binding(round1_package: &str) -> Vec<u8> {
+    [
+        REGISTRATION_BINDING,
+        Sha256::digest(round1_package.as_bytes()).as_slice(),
+    ]
+    .concat()
+}
+
+/// What a sign-in ticket is for: the tenant and the interaction, each field length-prefixed as
+/// the approval message does it, the query `0x00` when absent and `0x01 ‖ query` when present.
+fn challenge_binding(tenant: &[u8; 16], scope: &InteractionScope) -> Vec<u8> {
+    let mut binding = Vec::with_capacity(64 + scope.method.len() + scope.path.len());
+    binding.extend_from_slice(CHALLENGE_BINDING);
+    binding.extend_from_slice(tenant);
+    for field in [scope.method.as_str(), scope.path.as_str()] {
+        binding.extend_from_slice(&(field.len() as u32).to_be_bytes());
+        binding.extend_from_slice(field.as_bytes());
+    }
+    match &scope.query {
+        None => binding.push(0),
+        Some(q) => {
+            binding.push(1);
+            binding.extend_from_slice(q.as_bytes());
+        }
+    }
+    binding
 }
 
 fn hex_array<const N: usize>(text: &str) -> Option<[u8; N]> {

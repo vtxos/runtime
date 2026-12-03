@@ -96,7 +96,7 @@ On attach, the runtime imports the newest state on the disk, unmounted, and read
 
 There is no rewind. Before this, boot imported with `zpool import -T <anchored txg>`, which takes the newest uberblock *at or below* that txg and, if that one fails to load, quietly tries older ones. Three txgs after an anchor, its blocks can already have been reused.
 
-Anchors are found by their retained versions, by galloping then bisecting, because they are contiguous and none can be deleted. A host cannot hide the newest one behind a delete marker.
+Anchors are found by their retained versions, by galloping then bisecting, then one listing of the keys above the answer: a chain is resumed only from its highest surviving anchor. A host cannot hide the newest one behind a delete marker. An anchor deleted outright once its retention lapsed (what `s3:DeleteObjectVersion` allows then, and why production's retention is long) leaves a hole: one the probes land on makes the search answer too low while higher anchors survive, and the pool is refused rather than rolled back; one they never probe loses history, not the tip, which is what admission checks the disk against.
 
 **Releases.** Every anchor carries the runtime release (`ENCLAVE_RELEASE`, measured into PCR0) and the guest release (`AEGIRA_RELEASE` in the guest file's settings, measured into PCR16) that wrote it. Attaching refuses a pool whose newest anchor names a higher number of either, before it claims a generation. Since every attach that opens a pool anchors at once, an older release whose anchor was the newest can no longer open the pool afterwards.
 

@@ -148,6 +148,48 @@ pub struct MemoryBackend {
     /// Test-helper: an error the next PUT, conditional or not, returns
     /// instead of storing.
     fail_next_put: Arc<RwLock<Option<StoreError>>>,
+    /// Test-helper: an error the next conditional PUT returns *after* storing:
+    /// the write landed and the answer was lost.
+    fail_next_put_after_storing: Arc<RwLock<Option<StoreError>>>,
+    /// Test-helper: an error the next retained read returns instead of looking.
+    fail_next_read: Arc<RwLock<Option<StoreError>>>,
+    /// Test-helper: the next conditional PUT waits here until released, then
+    /// fails without storing: a request in flight while the world moves on.
+    hang_next_put: Arc<RwLock<Option<Hang>>>,
+}
+
+struct Hang {
+    entered: Arc<tokio::sync::Notify>,
+    released: tokio::sync::oneshot::Receiver<()>,
+    error: StoreError,
+}
+
+impl std::fmt::Debug for Hang {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Hang")
+            .field("error", &self.error)
+            .finish_non_exhaustive()
+    }
+}
+
+/// The test's end of [`MemoryBackend::hang_next_put`].
+pub struct HungPut {
+    entered: Arc<tokio::sync::Notify>,
+    release: Option<tokio::sync::oneshot::Sender<()>>,
+}
+
+impl HungPut {
+    /// Resolves once the PUT has arrived and is waiting.
+    pub async fn entered(&self) {
+        self.entered.notified().await;
+    }
+
+    /// Let the PUT go: it fails with the error it was given.
+    pub fn release(mut self) {
+        if let Some(tx) = self.release.take() {
+            let _ = tx.send(());
+        }
+    }
 }
 
 impl Default for MemoryBackend {
@@ -163,12 +205,51 @@ impl MemoryBackend {
             next_mpu_id: Arc::new(AtomicU64::new(1)),
             next_etag: Arc::new(AtomicU64::new(1)),
             fail_next_put: Arc::new(RwLock::new(None)),
+            fail_next_put_after_storing: Arc::new(RwLock::new(None)),
+            fail_next_read: Arc::new(RwLock::new(None)),
+            hang_next_put: Arc::new(RwLock::new(None)),
+        }
+    }
+
+    /// Test-helper: the next conditional PUT waits until the handle is released,
+    /// then fails with `e`, storing nothing. `entered()` says when it arrived.
+    pub fn hang_next_put(&self, e: StoreError) -> HungPut {
+        let entered = Arc::new(tokio::sync::Notify::new());
+        let (tx, rx) = tokio::sync::oneshot::channel();
+        *self.hang_next_put.write() = Some(Hang {
+            entered: entered.clone(),
+            released: rx,
+            error: e,
+        });
+        HungPut {
+            entered,
+            release: Some(tx),
         }
     }
 
     /// Test-helper: make the next PUT fail with `e`, storing nothing.
     pub fn fail_next_put(&self, e: StoreError) {
         *self.fail_next_put.write() = Some(e);
+    }
+
+    /// Test-helper: the next conditional PUT stores its object and then fails
+    /// with `e`: what a lost response, or a client timeout, looks like.
+    pub fn fail_next_put_after_storing(&self, e: StoreError) {
+        *self.fail_next_put_after_storing.write() = Some(e);
+    }
+
+    /// Test-helper: the next retained read fails with `e`.
+    pub fn fail_next_read(&self, e: StoreError) {
+        *self.fail_next_read.write() = Some(e);
+    }
+
+    /// Test-helper: `DeleteObjectVersion` on a key whose retention has lapsed.
+    /// Every version goes, marker included; the key reads as never written.
+    pub fn expunge(&self, key: &str) {
+        let mut g = self.state.write();
+        g.objects.remove(key);
+        g.retained.remove(key);
+        g.delete_markers.remove(key);
     }
 
     /// Test-helper: count of committed objects.
@@ -249,6 +330,9 @@ impl Backend for MemoryBackend {
 
     /// Reads straight through a delete marker, which is the whole point.
     async fn get_retained_blob(&self, key: &str) -> StoreResult<GetBlobOutput> {
+        if let Some(e) = self.fail_next_read.write().take() {
+            return Err(e);
+        }
         let g = self.state.read();
         let b = g.retained(key).ok_or(StoreError::NotFound)?;
         Ok(GetBlobOutput {
@@ -282,9 +366,28 @@ impl Backend for MemoryBackend {
         Ok(self.meta_from_stored(&key, &stored))
     }
 
+    async fn next_retained_key(&self, prefix: &str, after: &str) -> StoreResult<Option<String>> {
+        let g = self.state.read();
+        // A marked key is still stored, so it still counts: hidden is not gone.
+        // The fake keeps no marker-only keys (`delete_one` removes an unretained
+        // object outright), so `objects` and `retained` are the surviving versions.
+        Ok(g.objects
+            .keys()
+            .chain(g.retained.keys())
+            .filter(|k| k.starts_with(prefix) && k.as_str() > after)
+            .min()
+            .cloned())
+    }
+
     async fn put_blob_if_not_exists(&self, input: PutBlobInput) -> StoreResult<BlobMeta> {
         if let Some(e) = self.fail_next_put.write().take() {
             return Err(e);
+        }
+        let hang = self.hang_next_put.write().take();
+        if let Some(hang) = hang {
+            hang.entered.notify_one();
+            let _ = hang.released.await;
+            return Err(hang.error);
         }
         let mut g = self.state.write();
         // `If-None-Match: *` tests the *current* version, and a delete marker
@@ -309,6 +412,9 @@ impl Backend for MemoryBackend {
         };
         let key = input.key;
         g.objects.insert(key.clone(), stored.clone());
+        if let Some(e) = self.fail_next_put_after_storing.write().take() {
+            return Err(e);
+        }
         Ok(self.meta_from_stored(&key, &stored))
     }
 
@@ -1083,5 +1189,37 @@ mod tests {
         .unwrap();
         b.delete_blob("slabs/0001").await.unwrap();
         assert_eq!(b.object_count(), 0);
+    }
+
+    /// The listing above a key sees a hidden version and not an expunged one.
+    #[tokio::test]
+    async fn next_retained_key_skips_expunged_keys_and_sees_through_markers() {
+        let b = MemoryBackend::new();
+        let locked = |key: &str| {
+            PutBlobInput::new(key, Bytes::from_static(b"x")).with_object_lock(
+                crate::store::backend::ObjectLock {
+                    mode: crate::store::backend::ObjectLockMode::Compliance,
+                    retain_until: std::time::SystemTime::now()
+                        + std::time::Duration::from_secs(3600),
+                },
+            )
+        };
+        for k in ["c/0", "c/1", "c/2", "c/3", "d/0"] {
+            b.put_blob_if_not_exists(locked(k)).await.unwrap();
+        }
+        let next = |after: &'static str| {
+            let b = b.clone();
+            async move { b.next_retained_key("c/", after).await.unwrap() }
+        };
+        assert_eq!(next("c/1").await.as_deref(), Some("c/2"));
+        // Hidden, not gone.
+        b.delete_blob("c/2").await.unwrap();
+        assert_eq!(next("c/1").await.as_deref(), Some("c/2"));
+        // Gone.
+        b.expunge("c/2");
+        assert_eq!(next("c/1").await.as_deref(), Some("c/3"));
+        assert_eq!(next("c/3").await, None);
+        // From the prefix itself: the first member, and never the neighbour prefix.
+        assert_eq!(next("c/").await.as_deref(), Some("c/0"));
     }
 }

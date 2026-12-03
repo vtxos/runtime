@@ -348,9 +348,10 @@ The document's `user_data` binds the TLS certificate this connection actually se
 A native client verifies the chain against the Nitro root, the document's freshness, its nonce, PCR0, PCR16 and the certificate hash, and pins that certificate, all **before** sending its signature and its ECDH partial, the one thing that opens its data. Each request is approved on its own:
 
 ```text
-POST /auth/request/options   {group_key, method, path, query}   → single-use challenge, attested
-POST /auth/request/verify    {challenge_id, signature, ecdh}    → single-use token (60 s)
+POST /auth/request/options   {group_key, method, path, query}   → a challenge ticket (nothing kept), attested
+POST /auth/request/verify    {challenge_id, group_key, method, path, query, signature, ecdh} → single-use token (60 s)
 <the request>                Authorization: Bearer <token>
+GET  /enclave/health                                            → 200 "ok": liveness for a probe, no token, no document
 ```
 
 The signature is BIP-340 by the app's share of the wallet key, over the challenge, the interaction and the hash of the certificate the connection was served, so a signature relayed to any other connection is refused. The approval binds method, path and query, not the body or each message of a stream. Registration is open and creates a new, empty tenant. The runtime refuses to start if a document would exceed 16 KiB; client transports should allow at least 32 KiB for the whole response head, certificate chain included. Browser JavaScript cannot inspect the TLS peer certificate this flow depends on, so clients are native apps. See [client integration](docs/CLIENT_INTEGRATION.md) and the standalone [`nitro-attest`](crates/nitro-attestation/src/bin/nitro-attest.rs) verifier.
@@ -415,6 +416,9 @@ The emulator's alternatives exist only in the `testing` build, which the emulato
 | Background tasks per tenant / attempts per occurrence | 64 / 5 |
 | Held connections per tenant / message size | 8 / 256 KiB |
 | Enrolled devices per tenant | 8 |
+| Memory per guest instance (memories and tables) | 128 MiB |
+| Request instances alive at once / wait before 503 | 8 / 5 s |
+| Request body handed to a `wasi:http` guest, or sized response held | 8 MiB |
 
 ## Build, test, and deploy
 
@@ -436,6 +440,8 @@ cargo build --release -p enclave-runtime --features testing --bin wallet-client 
 | `scripts/ci-mobile-android.sh`, `scripts/ci-mobile-ios.sh` | The client library on each platform: built, its bindings and Turbo Module generated, the TypeScript checked, and the example app built against them. Not CI jobs: the package's release workflow runs them |
 
 `cargo test --workspace` alone does not replace these: ignored tests need `--include-ignored`, guests build separately, and some binaries need features. Keep the `testing` feature out of production images.
+
+**Releasing** is a `runtime-v<x.y.z>` tag: [`release.yml`](.github/workflows/release.yml) builds the runtime binary, the ZFS kernel and the e2e-configured image, builds each again with `--rebuild` so a difference fails the run, and publishes `pcr.json` and `SHA256SUMS` as a reference. That PCR0 is the e2e configuration's, not a deployed Vault's: a deployment bakes its own `deployment.nix` in and compares its own build with the same tag (wave-space/infra, `vault/verify-release.sh`).
 
 **Deploying** happens outside this repository, which builds the runtime and tests it, in an emulated enclave. A deployment keeps a file in the shape of the e2e's [`deployment.nix`](tests/qemu/deployment.nix) with its own infrastructure, and builds its image from it with this flake's `lib.x86_64-linux.mkEif`. Here, `nix build .#eif` is the production binary with the e2e's settings, for checking the build reproduces.
 
@@ -471,7 +477,7 @@ Reproducibility, and which inputs remain pinned AWS prebuilt artifacts, are cove
 | Single active writer | One enclave imports the pool; no failover |
 | Parent disk on Nitro | A deployment's parent serves the pool's EBS volume with stock nbdkit; not yet proven on hardware. The emulator serves a disk image with `tests/qemu/nbd-stub.py` |
 | Anchors | Serial across tenants; each is a pool sync and an S3 round trip |
-| Resource isolation | Cache and queue limits exist; per-guest memory quotas and public-service admission control do not |
+| Resource isolation | Per-instance memory, live-instance and body caps exist; admission control by client does not: the enclave never sees a client address (every connection arrives from the parent's proxy) |
 | Upgrades | A new PCR16 is not a migration. The guest owns its schema and queued-payload evolution |
 
 The [roadmap](docs/ROADMAP.md) records milestone history.

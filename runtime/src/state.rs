@@ -1,8 +1,95 @@
-//! The store-data type both binaries hand to wasmtime.
+//! The store-data type both binaries hand to wasmtime, and the ceiling on what
+//! one instance may hold.
 
 use wasmtime::component::ResourceTable;
-use wasmtime::{Result, Store};
+use wasmtime::Store;
 use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
+
+/// What one guest instance may hold in linear memories and tables together.
+///
+/// A component instance holds several core memories, so `wasmtime::StoreLimits`,
+/// which bounds each memory on its own, is no ceiling on the instance; this
+/// sums their growth. Over the cap, growth fails as the wasm spec allows
+/// (`memory.grow` answers -1), the guest's allocator fails, and that one call
+/// ends. Nothing else in the enclave notices. Eight request instances at once
+/// ([`crate::serve::http`]) and eight task attempts keep the total under what a
+/// 3 GiB enclave has.
+pub(crate) const INSTANCE_MEMORY_LIMIT: usize = 128 << 20;
+
+/// The accounting behind [`INSTANCE_MEMORY_LIMIT`], one per store.
+#[derive(Default)]
+pub(crate) struct InstanceLimits {
+    /// Bytes approved and not since given back.
+    used: usize,
+    /// The last approval, given back if wasmtime reports the allocation failed
+    /// anyway: approving a growth does not make it succeed.
+    pending: usize,
+    warned: bool,
+}
+
+impl InstanceLimits {
+    fn grow(&mut self, delta: usize) -> wasmtime::Result<bool> {
+        match self.used.checked_add(delta) {
+            Some(total) if total <= INSTANCE_MEMORY_LIMIT => {
+                self.used = total;
+                self.pending = delta;
+                Ok(true)
+            }
+            _ => {
+                if !self.warned {
+                    tracing::warn!(
+                        used = self.used,
+                        asked = delta,
+                        limit = INSTANCE_MEMORY_LIMIT,
+                        "a guest instance asked for more memory than its ceiling; the growth failed"
+                    );
+                    self.warned = true;
+                }
+                self.pending = 0;
+                Ok(false)
+            }
+        }
+    }
+
+    fn give_back(&mut self) {
+        self.used = self.used.saturating_sub(self.pending);
+        self.pending = 0;
+    }
+}
+
+impl wasmtime::ResourceLimiter for InstanceLimits {
+    fn memory_growing(
+        &mut self,
+        current: usize,
+        desired: usize,
+        _maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        self.grow(desired.saturating_sub(current))
+    }
+
+    fn memory_grow_failed(&mut self, _error: wasmtime::Error) -> wasmtime::Result<()> {
+        self.give_back();
+        Ok(())
+    }
+
+    fn table_growing(
+        &mut self,
+        current: usize,
+        desired: usize,
+        _maximum: Option<usize>,
+    ) -> wasmtime::Result<bool> {
+        self.grow(
+            desired
+                .saturating_sub(current)
+                .saturating_mul(std::mem::size_of::<usize>()),
+        )
+    }
+
+    fn table_grow_failed(&mut self, _error: wasmtime::Error) -> wasmtime::Result<()> {
+        self.give_back();
+        Ok(())
+    }
+}
 
 /// Implements `WasiView`, so `wasmtime-wasi` serves every WASI interface —
 /// the filesystem included, over the directory the guest was preopened.
@@ -14,6 +101,8 @@ pub struct State {
     pub(crate) telemetry: Option<crate::telemetry::TelemetryContext>,
     /// This tenant's wallet key, on an authenticated request only — see [`crate::signer`].
     pub(crate) signer: Option<crate::signer::SignerContext>,
+    /// The instance's memory ceiling; the store's limiter points here.
+    pub(crate) limits: InstanceLimits,
     wasi: WasiCtx,
     table: ResourceTable,
     http: wasmtime_wasi_http::WasiHttpCtx,
@@ -29,6 +118,7 @@ impl State {
             notify: None,
             telemetry: None,
             signer: None,
+            limits: InstanceLimits::default(),
             wasi,
             table: ResourceTable::new(),
             http: wasmtime_wasi_http::WasiHttpCtx::new(),
@@ -76,8 +166,53 @@ impl wasmtime_wasi_http::p2::WasiHttpView for State {
     }
 }
 
-/// Convenience for callers that need a `Store` without naming `State`'s
-/// internals.
-pub fn new_store(engine: &wasmtime::Engine, state: State) -> Result<Store<State>> {
-    Ok(Store::new(engine, state))
+/// The one way a `Store` is made: with its instance's memory ceiling attached.
+/// Every request, task attempt and boot check goes through here.
+pub fn new_store(engine: &wasmtime::Engine, state: State) -> Store<State> {
+    let mut store = Store::new(engine, state);
+    store.limiter(|state| &mut state.limits);
+    store
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use wasmtime::{Engine, Memory, MemoryType};
+
+    const PAGE: usize = 64 * 1024;
+
+    fn store() -> Store<State> {
+        let engine = Engine::default();
+        let wasi = wasmtime_wasi::WasiCtxBuilder::new().build();
+        new_store(&engine, State::new(wasi))
+    }
+
+    /// Two memories of three quarters of the ceiling each: the second is
+    /// refused, which is the sum being bounded and not each memory alone; and
+    /// what a refused growth asked for is not held against the instance.
+    #[test]
+    fn an_instance_cannot_grow_past_the_ceiling() {
+        let mut store = store();
+        let three_quarters = (INSTANCE_MEMORY_LIMIT / 4 * 3 / PAGE) as u32;
+        Memory::new(&mut store, MemoryType::new(three_quarters, None)).expect("the first fits");
+        Memory::new(&mut store, MemoryType::new(three_quarters, None))
+            .expect_err("the second takes the instance past its ceiling");
+        // Nothing was reserved for the refusal: a small memory still fits.
+        Memory::new(&mut store, MemoryType::new(1, None)).expect("a page still fits");
+        assert_eq!(
+            store.data().limits.used,
+            INSTANCE_MEMORY_LIMIT / 4 * 3 + PAGE
+        );
+    }
+
+    /// Growth within the ceiling is approved and counted.
+    #[test]
+    fn growth_within_the_ceiling_is_counted() {
+        let mut store = store();
+        let memory = Memory::new(&mut store, MemoryType::new(1, None)).unwrap();
+        memory
+            .grow(&mut store, 3)
+            .expect("4 pages are well within the ceiling");
+        assert_eq!(store.data().limits.used, 4 * PAGE);
+    }
 }

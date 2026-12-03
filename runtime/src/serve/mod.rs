@@ -12,8 +12,9 @@
 //! exclude.
 //!
 //! ```text
-//!   :443 ──TLS──▶ hyper ──▶ /enclave/* ──▶ runtime (attestation, config)
-//!                       └──▶ everything else ──▶ guest
+//!   :443 ──TLS──▶ hyper ──▶ /enclave/health ──▶ 200, unauthenticated, unattested (a probe)
+//!                       ├──▶ /auth/*        ──▶ runtime (registration, sign-in; attested options)
+//!                       └──▶ everything else ──▶ guest, behind the gate
 //! ```
 
 pub mod attest;
@@ -21,6 +22,7 @@ pub mod client;
 pub mod egress;
 mod grpc;
 mod http;
+pub use http::HEALTH_PATH;
 pub mod pool;
 pub mod progress;
 pub mod tls;
