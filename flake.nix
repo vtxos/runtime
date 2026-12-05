@@ -108,6 +108,14 @@
       runtimeDeps = craneLib.buildDepsOnly runtimeArgs;
       enclave-runtime = craneLib.buildPackage (runtimeArgs // {
         cargoArtifacts = runtimeDeps;
+        # No symbol names in the binary. ThinLTO names the locals it promotes
+        # after a hash of the library's bitcode, and that bitcode records source
+        # positions (`!srcloc`, beside inline assembly) that move with the
+        # length of the build directory's path: /build under a sandboxed Nix,
+        # longer without one. The code came out the same and 249 names did not,
+        # so one tag gave two PCR0s (vault-mutinynet-v4). Nothing reads the
+        # names: the runtime takes no backtraces.
+        stripAllList = [ "bin" ];
       });
 
       # ---- the verifier ----------------------------------------------------
