@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796469887024,
+  "lastUpdate": 1796471837237,
   "repoUrl": "https://github.com/vtxos/runtime",
   "entries": {
     "Benchmark": [
@@ -743,6 +743,48 @@ window.BENCHMARK_DATA = {
             "name": "guest/dispatch/committing",
             "value": 1191544,
             "range": "± 402207",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "joshuaaruokhaitech@gmail.com",
+            "name": "Aruokhai Joshua",
+            "username": "aruokhai"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "ccf2073727d538c94b5d04b6c869c54efbc33431",
+          "message": "Merge pull request #19 from vtxos/deps/accept-wasmtime-advisories\n\ndeps: eleven more wasmtime advisories accepted until the upgrade (R11)",
+          "timestamp": "2026-12-05T13:50:24+02:00",
+          "tree_id": "f2f8207b48e78bf239308260bfa245f2056dbedc",
+          "url": "https://github.com/vtxos/runtime/commit/ccf2073727d538c94b5d04b6c869c54efbc33431"
+        },
+        "date": 1796471836692,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "guest/instantiate",
+            "value": 45492,
+            "range": "± 4445",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "guest/dispatch/trivial",
+            "value": 249800,
+            "range": "± 8812",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "guest/dispatch/committing",
+            "value": 1127319,
+            "range": "± 86983",
             "unit": "ns/iter"
           }
         ]
