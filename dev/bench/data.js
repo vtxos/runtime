@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796286310251,
+  "lastUpdate": 1796469887024,
   "repoUrl": "https://github.com/vtxos/runtime",
   "entries": {
     "Benchmark": [
@@ -701,6 +701,48 @@ window.BENCHMARK_DATA = {
             "name": "guest/dispatch/committing",
             "value": 1022847,
             "range": "± 1960300",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "joshuaaruokhaitech@gmail.com",
+            "name": "Aruokhai Joshua",
+            "username": "aruokhai"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "3367b44ab8f5e2dc91f972eb945f1d87343cb692",
+          "message": "Merge pull request #18 from vtxos/build/reproducible-runtime-binary\n\nbuild: no symbol names in the runtime binary, so the build directory cannot change PCR0",
+          "timestamp": "2026-12-05T13:10:27+02:00",
+          "tree_id": "238c0045abfa5f67ee659c26cafc9820105ec7f4",
+          "url": "https://github.com/vtxos/runtime/commit/3367b44ab8f5e2dc91f972eb945f1d87343cb692"
+        },
+        "date": 1796469886452,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "guest/instantiate",
+            "value": 45447,
+            "range": "± 5953",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "guest/dispatch/trivial",
+            "value": 255120,
+            "range": "± 9267",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "guest/dispatch/committing",
+            "value": 1191544,
+            "range": "± 402207",
             "unit": "ns/iter"
           }
         ]
