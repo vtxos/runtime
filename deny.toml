@@ -11,8 +11,10 @@ version = 2
 yanked = "deny"
 # An advisory accepted knowingly goes here, with its id and the reason, never silently.
 # Accepted 2026-12-03, for the time it takes two upgrades that are their own changes:
-# wasmtime 44.0.3 -> >= 50.0.3 (docs/PRODUCTION_READINESS.md R11) and k256 0.13 -> 0.14
+# wasmtime 44.0.3 -> >= 50.0.4 (docs/PRODUCTION_READINESS.md R11) and k256 0.13 -> 0.14
 # (R12). Both are blockers before mainnet; the entries go when the upgrades land.
+# Eleven more wasmtime advisories came out on 2026-12-04 and were accepted on 2026-12-05 on the
+# same terms; they moved the upgrade's floor from 50.0.3 to 50.0.4.
 ignore = [
   # wasmtime
   { id = "RUSTSEC-2026-0222", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.10, 49.0.7 or 50.0.3 (R11, before mainnet)" },
@@ -28,6 +30,15 @@ ignore = [
   { id = "RUSTSEC-2026-0567", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.10, 49.0.7 or 50.0.3 (R11, before mainnet)" },
   { id = "RUSTSEC-2026-0569", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.10, 49.0.7 or 50.0.3 (R11, before mainnet)" },
   { id = "RUSTSEC-2026-0571", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.10, 49.0.7 or 50.0.3 (R11, before mainnet)" },
+  { id = "RUSTSEC-2026-0633", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.11, 50.0.4 or 51.0.1 (R11, before mainnet)" },
+  { id = "RUSTSEC-2026-0634", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.11, 50.0.4 or 51.0.1 (R11, before mainnet)" },
+  { id = "RUSTSEC-2026-0637", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.11, 50.0.4 or 51.0.1 (R11, before mainnet)" },
+  { id = "RUSTSEC-2026-0638", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.11, 50.0.4 or 51.0.1 (R11, before mainnet)" },
+  { id = "RUSTSEC-2026-0639", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.11, 50.0.4 or 51.0.1 (R11, before mainnet)" },
+  { id = "RUSTSEC-2026-0640", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.11, 50.0.4 or 51.0.1 (R11, before mainnet)" },
+  { id = "RUSTSEC-2026-0642", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.11, 50.0.4 or 51.0.1 (R11, before mainnet)" },
+  { id = "RUSTSEC-2026-0646", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.11, 50.0.4 or 51.0.1 (R11, before mainnet)" },
+  { id = "RUSTSEC-2026-0648", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.11, 50.0.4 or 51.0.1 (R11, before mainnet)" },
   # wasmtime-wasi
   { id = "RUSTSEC-2026-0188", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.10, 49.0.7 or 50.0.3 (R11, before mainnet)" },
   { id = "RUSTSEC-2026-0314", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.10, 49.0.7 or 50.0.3 (R11, before mainnet)" },
@@ -41,6 +52,8 @@ ignore = [
   { id = "RUSTSEC-2026-0350", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.10, 49.0.7 or 50.0.3 (R11, before mainnet)" },
   { id = "RUSTSEC-2026-0376", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.10, 49.0.7 or 50.0.3 (R11, before mainnet)" },
   { id = "RUSTSEC-2026-0421", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.10, 49.0.7 or 50.0.3 (R11, before mainnet)" },
+  { id = "RUSTSEC-2026-0629", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.11, 50.0.4 or 51.0.1 (R11, before mainnet)" },
+  { id = "RUSTSEC-2026-0631", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.11, 50.0.4 or 51.0.1 (R11, before mainnet)" },
   # crypto-bigint 0.5, under k256 0.13: timing variability in constant-time arithmetic
   { id = "RUSTSEC-2026-0387", reason = "needs k256 0.14 / elliptic-curve 0.14 in threshold and enclave-auth (R12, before mainnet)" },
 ]
