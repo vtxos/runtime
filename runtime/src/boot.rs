@@ -21,7 +21,9 @@
 //! 2. Find this release's sealed master secret, `versions/<vid>/sealed-key`,
 //!    and open it; or, on the release's first boot, mint one and write it
 //!    once, under Object Lock. That write is the release's lease: two first
-//!    boots race it and one wins.
+//!    boots race it and one wins, and the loser stops without using what it
+//!    minted. Under KMS the record carries the release's receipt for its key,
+//!    checked before the key is used ([`crate::keys::kms`]).
 //! 3. Bring up the disk, and attach the tenants whose keys this release kept.
 //!
 //! A tenant this release never saw waits, attached by nothing, until its owner

@@ -74,8 +74,15 @@ impl nitro_nsm::Nsm for SigningNsm {
             .filter(|(_, pcr)| pcr.locked)
             .map(|(index, pcr)| (index as u32, pcr.value.clone()))
             .collect();
-        self.chain
-            .document_with_pcrs(request.user_data.clone(), request.nonce.clone(), pcrs)
+        let signed = self.chain.document_with_pcrs(
+            request.user_data.clone(),
+            request.nonce.clone(),
+            pcrs,
+        )?;
+        // The public key too, which KMS encrypts to.
+        let mut document = nitro_attestation::parse(&signed)?;
+        document.public_key = request.public_key.clone();
+        self.chain.document_from(document)
     }
 
     fn describe_pcr(&self, index: u16) -> Result<nitro_nsm::Pcr> {

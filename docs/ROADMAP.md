@@ -113,9 +113,10 @@ reads the version through `ListObjectVersions`; the boot machine and
 role, and errors rather than answering "absent" without it.
 
 **4. Bind the attestation into the anchor.** *Partly done, differently.*
-`enclave_runtime::boot` writes a state-origin receipt at genesis — an NSM
-attestation committing to the filesystem's identity — and every later boot
-verifies it, so *which code created this state* is now established. `RootRecord`
+The state-origin receipt this item once described is gone. What establishes
+*which code created a release's key and secret* is the receipt a release's
+first boot writes beside its KMS pointer, which every later boot verifies
+before using the key ([`keys/kms.rs`](../runtime/src/keys/kms.rs)). `RootRecord`
 has no `attestation` field (an earlier version of this document claimed it did);
 recording a PCR digest per *commit* would turn the chain into a full audit log
 rather than a statement about the origin, and would put an NSM signature in the

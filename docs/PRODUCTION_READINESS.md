@@ -432,6 +432,20 @@ reason, and tracked as R11 and R12, blockers before mainnet; the entries go when
   release and the new one before each install, `operator-master.sh` sealing, and the host role
   losing the SecureString. PCR0 changes.
 
+- [ ] **R15 · Blocker · A release's key pointer is unattested (issue #20).** Every check on a
+  release's KMS key (`keys/policy.rs`) is of the key as it is now. A key the parent's role created
+  open, generated a data key from in the clear, then locked with exactly the release policy passes
+  them all, so a pointer to it planted at `versions/<vid>/sealed-key` before the release's first
+  boot (or after its Object Lock lapses) gives the release a master secret the parent knows, and
+  with it the release's cache of tenant keys. Change: `mint` ends by having the NSM attest the
+  pointer's exact bytes (`user_data = sha256(domain ‖ pointer)`), and the record becomes
+  `[2, pointer, receipt]`; `open` requires the receipt to verify against the AWS Nitro root at its
+  own signing time and to carry this PCR0 and PCR16 before KMS is asked anything. A version-1 record
+  is refused, never re-minted. PCR0 changes, so each environment's next release is a new `vid` that
+  mints with a receipt; old releases' records are never read by it. Left: the receipt shows
+  origin, not freshness. Once a record's retention lapses, an earlier genuine record of the same
+  release can be put back (continuity, not secrecy).
+
 Verified sound, for the record: attestation binds `sha256(leaf) ‖ sha256(guest)` and the nonce
 (`serve/attest.rs:232-238`), header stripped on unattested responses, no resumed TLS sessions;
 PCR16 extended once and locked before any key is asked (`guest.rs:128-181`, `boot.rs:70-94`);
