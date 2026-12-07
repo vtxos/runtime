@@ -312,6 +312,11 @@ impl MasterKeySource for Racing {
     }
 
     async fn open(&self, sealed: &SealedKey) -> anyhow::Result<MasterSecret> {
+        assert_eq!(
+            sealed.as_bytes(),
+            self.rival.as_bytes(),
+            "the winner's record"
+        );
         StaticKey::new(MasterSecret::from_bytes([1; 32]))
             .open(sealed)
             .await

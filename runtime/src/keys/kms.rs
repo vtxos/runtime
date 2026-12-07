@@ -68,8 +68,9 @@
 //! So only [`mint`](MasterKeySource::mint) — after creating the key with its
 //! final policy and generating the secret to an attested recipient — asks the
 //! NSM for a **receipt**: an attestation document whose `user_data` is
-//! `sha256(RECEIPT_DOMAIN ‖ pointer)`, over the pointer's exact bytes. The
-//! sealed record is the pointer and its receipt together, written once. Before
+//! `sha256(RECEIPT_DOMAIN ‖ pointer)`, over the pointer's exact bytes, and
+//! checks it as `open` will. The sealed record is the pointer and its receipt
+//! together, written once. Before
 //! [`open`](MasterKeySource::open) acts on anything the record says, it
 //! requires the receipt to verify against the pinned AWS Nitro root and to
 //! carry this enclave's PCR0 and PCR16. A document with those registers comes
@@ -86,7 +87,9 @@
 //! judged at the document's own signing time, so a release that was off for
 //! longer than a leaf certificate lives (about three hours) still boots. The
 //! signature, the chain and the pinned root are checked as for any document;
-//! only the instant the validity windows are judged at moves. It does not show
+//! only the instant the validity windows are judged at moves. The cost: a Nitro
+//! signing key is trusted for receipts after its certificate expires, so one
+//! that leaked could still sign a receipt backdated into its window. It does not show
 //! the record is the newest or the only one: once a record's retention lapses,
 //! a host that kept an earlier genuine record of the same release can put it
 //! back. That secret was still made safely, so the cost is continuity (the
@@ -148,10 +151,12 @@ fn seal(pointer: &[u8], receipt: &[u8]) -> Result<SealedKey> {
 /// The pointer's bytes and its receipt, from a sealed record. Neither is
 /// checked here.
 fn unseal(sealed: &SealedKey) -> Result<(Vec<u8>, Vec<u8>)> {
-    let value: ciborium::Value =
-        ciborium::from_reader(sealed.as_bytes()).context("decoding the sealed key record")?;
+    const NOT_KMS: &str = "this is not a KMS key record. A blob sealed by the static development \
+                           source is not one: that is the expected outcome of pointing a \
+                           production build at a development store";
+    let value: ciborium::Value = ciborium::from_reader(sealed.as_bytes()).context(NOT_KMS)?;
     let ciborium::Value::Array(fields) = value else {
-        bail!("the sealed key record is not an array");
+        bail!(NOT_KMS);
     };
     let version = fields
         .first()
@@ -194,7 +199,7 @@ pub struct KeyPointer {
 }
 
 impl KeyPointer {
-    pub fn encode(&self) -> Result<SealedKey> {
+    pub(crate) fn encode(&self) -> Result<SealedKey> {
         let context: Vec<_> = self
             .context
             .iter()
@@ -217,7 +222,7 @@ impl KeyPointer {
         Ok(SealedKey::from_bytes(out))
     }
 
-    pub fn decode(sealed: &SealedKey) -> Result<Self> {
+    pub(crate) fn decode(sealed: &SealedKey) -> Result<Self> {
         let value: ciborium::Value =
             ciborium::from_reader(sealed.as_bytes()).context("decoding the key pointer")?;
         let ciborium::Value::Array(fields) = value else {
@@ -654,15 +659,17 @@ impl MasterKeySource for KmsAttestedKey {
         // this release's code made safely, and the receipt says so.
         let pointer = pointer.encode()?;
         let receipt = self.receipt(pointer.as_bytes())?;
+        // Checked as every later boot will check it, before `boot.rs` locks it in
+        // place: a receipt this build would refuse fails this first boot, which
+        // can be retried, rather than every boot after it.
+        self.check_receipt(pointer.as_bytes(), &receipt).context(
+            "this release's receipt for its own key pointer does not pass, so it is not written",
+        )?;
         Ok((secret, seal(pointer.as_bytes(), &receipt)?))
     }
 
     async fn open(&self, sealed: &SealedKey) -> Result<MasterSecret> {
-        let (pointer, receipt) = unseal(sealed).context(
-            "this filesystem's key pointer could not be read. A blob sealed by the static \
-             development source cannot be opened by KMS — that is the expected outcome of \
-             pointing a production build at a development store.",
-        )?;
+        let (pointer, receipt) = unseal(sealed).context("refusing this release's key record")?;
         // Before anything the pointer says is acted on, KMS included: whatever
         // the key's policy is now, only this receipt shows the secret was made
         // safely (see the module documentation).
@@ -791,6 +798,7 @@ mod tests {
             err.contains("has no receipt") && err.contains("no other is minted"),
             "{err}"
         );
+        assert!(!err.contains("static development source"), "{err}");
     }
 
     #[test]
@@ -884,7 +892,10 @@ mod tests {
     fn a_static_key_blob_is_not_a_pointer() {
         let mut blob = b"enclave-UNSEALED-development-key-v1\n".to_vec();
         blob.extend_from_slice(&[7u8; 32]);
-        assert!(KeyPointer::decode(&SealedKey::from_bytes(blob)).is_err());
+        let blob = SealedKey::from_bytes(blob);
+        assert!(KeyPointer::decode(&blob).is_err());
+        let err = format!("{:#}", unseal(&blob).unwrap_err());
+        assert!(err.contains("static development source"), "{err}");
     }
 
     #[test]
@@ -1568,6 +1579,23 @@ mod tests {
                     .body(SdkBody::from(answer.to_string()))
                     .unwrap()
             }
+        }
+
+        /// A receipt this build would refuse fails the first boot, which can be
+        /// retried, instead of being handed back to be locked in place.
+        #[tokio::test]
+        async fn a_first_boot_checks_its_own_receipt() {
+            let (_, source, _) = Account::new();
+            let source = source.with_receipt_root(TestChain::new().unwrap().root_der());
+            let err = match source.mint().await {
+                Ok(_) => panic!("minted"),
+                Err(err) => format!("{err:#}"),
+            };
+            assert!(
+                err.contains("is not written")
+                    && err.contains("does not chain to the expected root"),
+                "{err}"
+            );
         }
 
         /// A first boot mints and seals; a restart opens the same secret. The

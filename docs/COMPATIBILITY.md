@@ -24,25 +24,22 @@ Shared memory, `mmap` and advisory locks are not in WASI, so SQLite needs `locki
 
 ## Storage format versions
 
-The state-origin receipt names a layout version (`zfs/state-origin/vN`), so a store cannot be opened under a runtime that means something different by it.
-
-| Version | Layout |
+| Layout | |
 |---|---|
-| v1 | One ZFS pool for the whole enclave, its anchors under `{prefix}zfs/`. |
-| v2 | A control pool and a pool per tenant, anchors under `{prefix}zfs/control/` and `{prefix}zfs/pools/<id>/`. Current. |
+| v1 | One ZFS pool for the whole enclave, its anchors under `{prefix}zfs/`. Retired. |
+| v2 | A control pool and a pool per tenant keyed from a release, anchors under `{prefix}zfs/control/` and `{prefix}zfs/pools/<id>/`. Retired. |
+| Current | A pool per tenant, keyed from its owner, its anchors (`ZFSANCH3`) and generations under `{prefix}zfs/pools/<pool_id>/`; the registry (`tenants/`, `regions/`, `revoked/`) and each release's own keys (`versions/<vid>/`) in the roots bucket. See [STORAGE.md](STORAGE.md). |
 
-A v2 runtime **refuses a v1 store rather than touching it**: it finds the v1 anchors, sees no v2 control pool, and stops with a message pointing here — before it claims a generation, imports, or writes anything. A v1 store is never resumed or reformatted in place. (The safety does not rest on the version string alone: a v1 store still holds its sealed key, so the boot takes the resume path, not genesis, and so can never mint a second history over it.)
+This runtime has **no check for an older layout**: nothing in it looks for a v1 or v2 store, so nothing refuses one. Do not boot it against one.
 
-### Migrating a v1 store to v2
+### Moving from an older store
 
-There is no in-place migration; the layouts put the bytes in different places. The procedure is offline and keeps the original until the new store is proven:
+There is no in-place migration: the layouts put the bytes in different places, and v1 and v2 pools are keyed from a release, not from their owners. The procedure is offline and keeps the original until the new store is proven:
 
-1. Leave the v1 EBS volume and its roots-bucket prefix **untouched** — do not boot a v2 runtime against them.
-2. Bring up v2 on a **new** volume and a **new** bucket prefix (a fresh genesis).
-3. Re-establish each tenant from the application's own source of truth, or copy guest data out of the v1 store with a one-off v1-capable reader and back in through v2. Tenant pools are created on first use.
-4. Retire the v1 volume and prefix only once the v2 store is verified serving.
-
-Guest data does not carry across automatically: a tenant's v1 files lived in one shared pool, and v2 puts each tenant's in its own.
+1. Leave the old EBS volume and its roots-bucket prefix **untouched**: do not boot this runtime against them.
+2. Bring this runtime up on a **new** volume and a **new** bucket prefix.
+3. Re-establish each tenant from the application's own source of truth, or copy guest data out of the old store with a one-off reader for its layout and back in through this runtime. Tenant pools are created on first use.
+4. Retire the old volume and prefix only once the new store is verified serving.
 
 ## Test coverage
 
