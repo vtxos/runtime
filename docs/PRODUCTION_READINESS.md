@@ -277,6 +277,43 @@ the rehearsals in I5, GitHub tag protection in I8, and the `d2cee83` bypass in I
   between signing and `valid_at`; stale-exit UX after a background renewal; exit broadcast;
   boarding past `boardingExitDelay`; mainnet `GetInfo` values; clock skew.
 
+- [ ] **R13 · Blocker · The operator master is readable with the parent instance role (#21).**
+  `keys/operator.rs` reads `/<name>/operator-master` with `get_parameter().with_decryption(true)`
+  using the instance role's credentials. So the parent, or anyone holding its role, derives every
+  tenant's cosigner share (`signer/dkg.rs`, `signer/mod.rs`) outside the enclave, and the guest's
+  signing policy never runs. The master cannot rotate, because every share is sealed under it.
+  Change: hold the master as KMS ciphertext under a key that releases only to recipient
+  attestation (role + PCR0 + PCR16), decrypt with `Recipient` and accept only
+  `CiphertextForRecipient`, as the release key already does. Then take `ssm:GetParameter` and
+  `kms:Decrypt` on the plaintext parameter away from the role. Needs an owner decision on the
+  release hand-off: approve each release's PCRs in that key's policy, or have one release hand the
+  master to the next by attestation.
+
+- [ ] **R14 · Blocker · The release key pointer is unattested (#20).** `boot.rs` resumes whenever
+  `versions/<vid>/sealed-key` exists, and `KmsAttestedKey::open` checks only the context, the key's
+  *current* state and the ciphertext hash. A key created open, used for a plaintext data key and
+  then locked passes every check, so a party that writes the pointer before a release's first
+  boot (or after its retention lapses) knows the master. The comment in `keys/kms.rs` (~L428)
+  still cites a "state-origin receipt" that no longer exists. Change: store an NSM attestation
+  with `user_data = sha256(pointer)` at genesis, verify it against this enclave's PCR0/PCR16 on
+  resume, extend the pointer's retention periodically, and fix the comment.
+
+- [ ] **R15 · Blocker (client) · The passkey PRF output crosses the JS bridge (#22).**
+  `Enclave.register`/`Enclave.open` in `clients/react-native/rust/vtxos-uniffi/src/lib.rs` take the PRF
+  bytes from JS, and with the stored record they are the phone's share. A malicious npm dependency,
+  OTA update or crash reporter captures them permanently. An open `Session` also signs for any JS
+  caller. Change: do the passkey assertion natively and pass the PRF straight to Rust, add native
+  confirmation for each `sign_round`, use short sessions, and zeroize on `Session.close()`.
+
+- [ ] **R16 · Should (docs) · Any script on the passkey's RP ID gets the phone's share (#23).**
+  `prf_salt()` is the fixed `sha256("vtxos/wallet/prf/v1")`. Change: require a dedicated RP ID
+  that serves no web content and has no other associated apps, and is never used for web login.
+  Optionally use a per-deployment salt. State the iCloud/Google account dependence in the client
+  docs.
+
+R13 with R15 or R16 gives both halves of the 2-of-2 key with no guest policy in the path: fix
+R13 first.
+
 Verified sound, for the record: output address derived from the group key and the caller's
 `signer_pk`/`exit_delay`/`network` (`renew.rs:244-251`); input ownership checked by exit delay
 (`policy.rs:186-220`); cosigner-key, tree, intent-output, commitment and connector checks
@@ -299,7 +336,8 @@ matter-money's e2e pack repinned), R5 (release workflow with input rebuilds, car
 enclave-auth tests, flake honours rust-toolchain.toml: PCR0 changes), R7, R8, R9. Not written:
 the h2 per-connection cap test (`#[ignore]`, CI), R6 (deferred by decision). Reviewed twice
 before commit (2026-12-03); what both reviews raised is in the branch. Boxes are ticked when the
-pull request merged (ticked 2026-12-03). Open: R6 (deferred), R11 and R12 (blockers, own pull requests).
+pull request merged (ticked 2026-12-03). Open: R6 (deferred), R11 and R12 (blockers, own pull requests), R13–R16 (security review
+issues #20–#23, 2026-12-07).
 
 Residual, R4: the spent-ticket set is one set for every tenant. Registration is open, so one
 registered caller doing verified sign-ins can fill it (65,536 entries, 60 s each: about a
@@ -440,6 +478,7 @@ public-IPv4 egress only; RNG is NSM-only and panics rather than degrades.
 
 | Date | Item | Where |
 | --- | --- | --- |
+| 2026-12-07 | Security review issues #20–#23 verified on main ccf2073 and tracked as R13–R16 | this file |
 | 2026-12-03 | Layer 3 merged: R1–R5, R7–R10 (storage, limits, stateless tickets, CI gate and release workflow, small fixes); R11 and R12 opened | this repo, PR #17, main f0a7381 |
 | 2026-12-02 | Layer 2 code merged (not applied): mainnet env in eu-north-1, alarms, IAM split, deploy checks, RUNBOOK | wave-space/infra PR #11, main 8665d2b |
 | 2026-12-01 | Review delivered; this tracker opened | this file |
