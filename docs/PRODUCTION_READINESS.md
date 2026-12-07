@@ -277,6 +277,14 @@ the rehearsals in I5, GitHub tag protection in I8, and the `d2cee83` bypass in I
   between signing and `valid_at`; stale-exit UX after a background renewal; exit broadcast;
   boarding past `boardingExitDelay`; mainnet `GetInfo` values; clock skew.
 
+- [ ] **R13 · Blocker · Operator master readable with the parent instance role.** See #21.
+- [ ] **R14 · Blocker · Release key pointer is unattested.** See #20.
+- [ ] **R15 · Blocker (client) · Passkey PRF output crosses the JS bridge.** See #22.
+- [ ] **R16 · Should (docs) · Any script on the passkey's RP ID gets the phone's share.** See #23.
+
+R13–R16 are the 2026-12-07 security-review issues; detail, repro and proposed fixes live in each issue.
+R13 with R15 or R16 yields both halves of the 2-of-2 key with no guest policy in the path, so fix R13 first.
+
 Verified sound, for the record: output address derived from the group key and the caller's
 `signer_pk`/`exit_delay`/`network` (`renew.rs:244-251`); input ownership checked by exit delay
 (`policy.rs:186-220`); cosigner-key, tree, intent-output, commitment and connector checks
@@ -299,7 +307,8 @@ matter-money's e2e pack repinned), R5 (release workflow with input rebuilds, car
 enclave-auth tests, flake honours rust-toolchain.toml: PCR0 changes), R7, R8, R9. Not written:
 the h2 per-connection cap test (`#[ignore]`, CI), R6 (deferred by decision). Reviewed twice
 before commit (2026-12-03); what both reviews raised is in the branch. Boxes are ticked when the
-pull request merged (ticked 2026-12-03). Open: R6 (deferred), R11 and R12 (blockers, own pull requests).
+pull request merged (ticked 2026-12-03). Open: R6 (deferred), R11 and R12 (blockers, own pull requests), R13–R16 (security review
+issues #20–#23, 2026-12-07).
 
 Residual, R4: the spent-ticket set is one set for every tenant. Registration is open, so one
 registered caller doing verified sign-ins can fill it (65,536 entries, 60 s each: about a
@@ -440,6 +449,7 @@ public-IPv4 egress only; RNG is NSM-only and panics rather than degrades.
 
 | Date | Item | Where |
 | --- | --- | --- |
+| 2026-12-07 | Security review issues #20–#23 verified on main ccf2073 and tracked as R13–R16 | this file |
 | 2026-12-03 | Layer 3 merged: R1–R5, R7–R10 (storage, limits, stateless tickets, CI gate and release workflow, small fixes); R11 and R12 opened | this repo, PR #17, main f0a7381 |
 | 2026-12-02 | Layer 2 code merged (not applied): mainnet env in eu-north-1, alarms, IAM split, deploy checks, RUNBOOK | wave-space/infra PR #11, main 8665d2b |
 | 2026-12-01 | Review delivered; this tracker opened | this file |
