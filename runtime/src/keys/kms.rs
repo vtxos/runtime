@@ -256,28 +256,6 @@ impl KmsAttestedKey {
         role_arn(me.arn().context("STS named no caller")?)
     }
 
-    /// A fresh key pair and an attestation document naming its public key.
-    ///
-    /// Both are per call, never reused and never stored. The document is what
-    /// KMS checks against the key policy; the key is what it encrypts to. A
-    /// replayed document is useless without the matching private key, which
-    /// exists only in this process for the length of one request.
-    fn recipient(&self) -> Result<(RecipientKey, RecipientInfo)> {
-        let key = RecipientKey::generate()?;
-        let document = self
-            .nsm
-            .attest(&AttestationRequest {
-                public_key: Some(key.public_key_der().to_vec()),
-                ..Default::default()
-            })
-            .context("attesting the recipient public key")?;
-        let info = RecipientInfo::builder()
-            .key_encryption_algorithm(KeyEncryptionMechanism::RsaesOaepSha256)
-            .attestation_document(Blob::new(document))
-            .build();
-        Ok((key, info))
-    }
-
     /// Refuse a key this enclave could not trust with its secret: one whose
     /// policy anybody could edit, or which releases to anything but this
     /// enclave's `role`, PCR0 and PCR16 ([`policy`]). Read from KMS itself, over
@@ -454,7 +432,7 @@ impl MasterKeySource for KmsAttestedKey {
         let role = self.role().await?;
         let created = self.create_key(&role).await?;
         let key_id = self.verify_key(&created, &role).await?;
-        let (key, recipient) = self.recipient()?;
+        let (key, recipient) = recipient(self.nsm.as_ref())?;
 
         let mut request = self
             .kms
@@ -541,7 +519,7 @@ impl MasterKeySource for KmsAttestedKey {
         self.verify_key(&pointer.key_id, &self.role().await?)
             .await?;
         let ciphertext = self.read_ciphertext(&pointer).await?;
-        let (key, recipient) = self.recipient()?;
+        let (key, recipient) = recipient(self.nsm.as_ref())?;
 
         let mut request = self
             .kms
@@ -569,6 +547,27 @@ impl MasterKeySource for KmsAttestedKey {
             .as_ref();
         to_secret(key.unwrap_ciphertext(for_recipient)?)
     }
+}
+
+/// A fresh key pair and an attestation document naming its public key.
+///
+/// Both are per call, never reused and never stored. The document is what
+/// KMS checks against the key policy; the key is what it encrypts to. A
+/// replayed document is useless without the matching private key, which
+/// exists only in this process for the length of one request.
+pub(super) fn recipient(nsm: &dyn Nsm) -> Result<(RecipientKey, RecipientInfo)> {
+    let key = RecipientKey::generate()?;
+    let document = nsm
+        .attest(&AttestationRequest {
+            public_key: Some(key.public_key_der().to_vec()),
+            ..Default::default()
+        })
+        .context("attesting the recipient public key")?;
+    let info = RecipientInfo::builder()
+        .key_encryption_algorithm(KeyEncryptionMechanism::RsaesOaepSha256)
+        .attestation_document(Blob::new(document))
+        .build();
+    Ok((key, info))
 }
 
 /// The role behind a role session's ARN: STS names the caller

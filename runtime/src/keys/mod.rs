@@ -178,8 +178,11 @@ pub struct MasterKeyConfig {
     /// a credentials problem.
     pub kms_endpoint: Option<String>,
     pub ssm_endpoint: Option<String>,
-    /// The SSM `SecureString` parameter the operator writes its master to.
+    /// The SSM parameter holding the operator master as KMS ciphertext.
     pub operator_master_parameter: Option<String>,
+    /// The operator master's SHA-256 as hex, which what KMS releases must match. Required
+    /// beside the parameter.
+    pub operator_master_sha256: Option<String>,
     /// The operator master as hex: testing builds only, and refused beside
     /// the parameter.
     pub operator_master: Option<String>,
@@ -245,20 +248,35 @@ pub fn open_key_source(
     }
 }
 
-/// The operator master, when this deployment has one: read from SSM, or fixed
+/// The operator master, when this deployment has one: KMS ciphertext in SSM, or fixed
 /// by configuration in a testing build. Both at once is refused, as for the
 /// master key, and neither leaves the DKG unavailable.
-pub fn open_operator_master(config: &MasterKeyConfig) -> Result<Option<OperatorMaster>> {
+pub fn open_operator_master(
+    config: &MasterKeyConfig,
+    nsm: Arc<dyn Nsm>,
+) -> Result<Option<OperatorMaster>> {
     match (&config.operator_master_parameter, &config.operator_master) {
         (Some(_), Some(_)) => bail!(
             "ENCLAVE_OPERATOR_MASTER was given alongside an operator master parameter. One of the \
              two is not what was meant, and guessing which would mean deriving every wallet \
              key from the wrong master."
         ),
-        (Some(parameter), None) => Ok(Some(OperatorMaster::ssm(
-            ssm_client(config),
-            parameter.clone(),
-        ))),
+        (Some(parameter), None) => {
+            let named = config.operator_master_sha256.as_deref().context(
+                "ENCLAVE_OPERATOR_MASTER_SHA256 is required: the SHA-256 of the operator master, \
+                 which the master KMS releases is checked against",
+            )?;
+            let mut sha256 = [0u8; 32];
+            hex::decode_to_slice(named.trim(), &mut sha256)
+                .context("ENCLAVE_OPERATOR_MASTER_SHA256 must be 64 hex characters")?;
+            Ok(Some(OperatorMaster::sealed(
+                nsm,
+                kms_client(config),
+                ssm_client(config),
+                parameter.clone(),
+                sha256,
+            )))
+        }
         #[cfg(any(test, feature = "testing"))]
         (None, Some(hex)) => Ok(Some(OperatorMaster::fixed(*operator::parse(hex)?))),
         #[cfg(not(any(test, feature = "testing")))]
@@ -350,6 +368,7 @@ mod tests {
             kms_endpoint: None,
             ssm_endpoint: None,
             operator_master_parameter: None,
+            operator_master_sha256: None,
             operator_master: None,
             access_key_id: access_key_id.map(str::to_string),
             secret_access_key: access_key_id.map(str::to_string),
@@ -362,5 +381,24 @@ mod tests {
     fn without_keys_kms_and_ssm_sign_as_the_instance_role() {
         assert!(format!("{:?}", credentials(&config(None))).contains("ImdsCredentialsProvider"));
         assert!(format!("{:?}", credentials(&config(Some("minio")))).contains("enclave-static"));
+    }
+
+    /// A master read from SSM is only taken against the hash the image names, so there is none
+    /// without it.
+    #[test]
+    fn the_master_s_parameter_needs_its_hash() {
+        let nsm: Arc<dyn Nsm> = Arc::new(nitro_nsm::fake::FakeNsm::new());
+        let mut config = config(None);
+        config.operator_master_parameter = Some("/p".into());
+        let err = open_operator_master(&config, nsm.clone()).unwrap_err();
+        assert!(
+            err.to_string().contains("ENCLAVE_OPERATOR_MASTER_SHA256"),
+            "{err}"
+        );
+
+        config.operator_master_sha256 = Some("ab".repeat(31));
+        assert!(open_operator_master(&config, nsm.clone()).is_err());
+        config.operator_master_sha256 = Some("ab".repeat(32));
+        assert!(open_operator_master(&config, nsm).unwrap().is_some());
     }
 }

@@ -420,6 +420,18 @@ reason, and tracked as R11 and R12, blockers before mainnet; the entries go when
   `Session`. A per-signature confirmation helps only if native code shows what is signed (the
   phone sees sighashes).
 
+- [ ] **R14 · Blocker · The parent's role reads the operator master (issue #21).**
+  `runtime/src/keys/operator.rs` read it as an SSM SecureString with the instance role, so a
+  compromised host or a leaked role credential could compute every tenant's cosigner share; with
+  one phone's share that is a signature no policy saw, and the master cannot rotate. Decided
+  2026-12-07: take the issue's fix. Change: the master is kept only as KMS ciphertext
+  (`/<name>/operator-master-ciphertext`) under one key per environment whose policy allows
+  `Decrypt` only with a recipient attestation for approved PCR0 + PCR16 pairs; the runtime
+  checks what KMS releases against `ENCLAVE_OPERATOR_MASTER_SHA256` (measured), so a parent
+  cannot substitute a master of its own. Infra: the key, `deploy.sh` approving the published
+  release and the new one before each install, `operator-master.sh` sealing, and the host role
+  losing the SecureString. PCR0 changes.
+
 Verified sound, for the record: attestation binds `sha256(leaf) ‖ sha256(guest)` and the nonce
 (`serve/attest.rs:232-238`), header stripped on unattested responses, no resumed TLS sessions;
 PCR16 extended once and locked before any key is asked (`guest.rs:128-181`, `boot.rs:70-94`);
