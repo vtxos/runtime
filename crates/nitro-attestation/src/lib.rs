@@ -143,9 +143,9 @@ pub struct Expectations {
     /// Maximum age, against the document's own timestamp.
     ///
     /// Left `None` for a document that is a statement about an *origin* rather
-    /// than a proof of liveness — a state-origin receipt is supposed to be
-    /// old, and expiring one would make a filesystem unmountable by the
-    /// passage of time. Set it for anything a client fetches live.
+    /// than a proof of liveness — a release key's receipt is supposed to be
+    /// old, and expiring one would make a release unbootable by the passage
+    /// of time. Set it for anything a client fetches live.
     pub max_age: Option<Duration>,
 }
 

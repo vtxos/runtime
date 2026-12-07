@@ -36,8 +36,14 @@
 //! - **No grants.** A grant made before the policy was locked would outlive
 //!   the lock.
 //!
-//! What is left to an attacker is to destroy: delete the key, the SSM copy or
-//! the store, and the enclave cannot boot. Nothing here makes it boot *wrong*.
+//! All of this is the key as it is now, and KMS keeps no history of a key. A
+//! key used while its policy was open and locked afterwards passes every
+//! check, and whoever used it knows the secret, so these checks alone
+//! cannot say a release's secret was made safely. That is the release's
+//! receipt, which [`super::kms`] checks first. With both, what is left to an
+//! attacker is to destroy (delete the key, the SSM copy or the store, and the
+//! enclave cannot boot) or, once a record's retention lapses, to put back an
+//! earlier genuine record of the same release.
 //!
 //! The check is an allow-list, deliberately. A policy is a small language with
 //! inversions, wildcards and `IfExists` operators; deciding in general whether

@@ -344,12 +344,15 @@
           # The deployment's name, which names every AWS resource it uses, by
           # one rule its infrastructure follows: the `<name>-roots` bucket, the
           # `enclave-name` tag on each release's KMS key, its sealed master
-          # secret and the operator's master under `/<name>/` in SSM, the log
-          # group, the metrics namespace and the task resources. Attested, so
-          # the host cannot point the image at another store.
+          # secret and the operator master's ciphertext under `/<name>/` in
+          # SSM, the log group, the metrics namespace and the task resources.
+          # Attested, so the host cannot point the image at another store.
           ENCLAVE_NAME = deployment.name;
           ENCLAVE_BUCKET_PREFIX = deployment.bucketPrefix or "";
           ENCLAVE_ID = deployment.fsId;
+          # The operator master's SHA-256: what KMS releases must hash to, so
+          # the host cannot hand the enclave a master of its own. Required.
+          ENCLAVE_OPERATOR_MASTER_SHA256 = deployment.operatorMasterSha256;
           AWS_REGION = deployment.region;
           # Which the task queue's URL and the scheduler role's ARN carry.
           ENCLAVE_ACCOUNT_ID = deployment.accountId or "";

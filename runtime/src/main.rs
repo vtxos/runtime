@@ -274,6 +274,11 @@ struct Settings {
     /// carry. Needed only with [`tasks`](Settings::tasks).
     account_id: Option<String>,
 
+    /// The operator master's SHA-256, 64 hex characters. What KMS releases from
+    /// `/<name>/operator-master-ciphertext` must hash to it, so a parent cannot hand over a master
+    /// of its own. Not a secret: the master is 32 random bytes. Required in a production build.
+    operator_master_sha256: Option<String>,
+
     /// The push application wake signals go through: an AWS End User Messaging Push
     /// application, whose FCM channel holds the Firebase credential.
     ///
@@ -478,6 +483,7 @@ impl Settings {
         );
         read!(env, aws region: or("us-east-1"));
         read!(env, account_id: optional());
+        read!(env, operator_master_sha256: optional());
         read!(env, push_app_id: optional());
         read!(env, guest_logs: flag());
         read!(env, xray: flag());
@@ -496,6 +502,7 @@ impl Settings {
             root_retention_secs,
             region,
             account_id,
+            operator_master_sha256,
             push_app_id,
             guest_logs,
             xray,
@@ -519,11 +526,12 @@ impl Settings {
         format!("/{}/master-key", self.name)
     }
 
-    /// The SSM `SecureString` the operator writes its master to: 64 hex characters, read the
-    /// first time a registration or sign-in needs it. Every wallet key's runtime half is derived
-    /// from it, and its share sealed under it in the tenant's record.
+    /// The operator master as KMS ciphertext, base64, which only an approved release can have
+    /// decrypted; read the first time a registration or sign-in needs it. Every wallet key's
+    /// runtime half is derived from the master, and its share sealed under it in the tenant's
+    /// record.
     fn operator_master_parameter(&self) -> String {
-        format!("/{}/operator-master", self.name)
+        format!("/{}/operator-master-ciphertext", self.name)
     }
 
     /// Where guest output goes beyond the console, in its `guest` stream.
@@ -653,6 +661,7 @@ impl Settings {
             // build takes the emulator's fixed one, or with none serves unauthenticated.
             operator_master_parameter: (!cfg!(any(test, feature = "testing")))
                 .then(|| self.operator_master_parameter()),
+            operator_master_sha256: self.operator_master_sha256.clone(),
             operator_master: self.testing.operator_master.clone(),
             access_key_id: self.testing.access_key_id.clone(),
             secret_access_key: self.testing.secret_access_key.clone(),
@@ -899,8 +908,9 @@ async fn run() -> Result<enclave_runtime::GuestOutcome> {
 
     // Signed approvals, when the deployment has an operator master: a tenant's
     // wallet key is made with it, and sign-in is a signature with that key.
+    let nsm = entropy.clone();
     let authentication =
-        match enclave_runtime::open_operator_master(&settings.master_key_config()?)? {
+        match enclave_runtime::open_operator_master(&settings.master_key_config()?, nsm)? {
             Some(master) => {
                 let keys = std::sync::Arc::new(enclave_runtime::signer::Keys::new(
                     zfs.registry().clone(),
@@ -1349,7 +1359,7 @@ mod tests {
         );
         assert_eq!(
             settings.operator_master_parameter(),
-            "/mm-vault-mutinynet/operator-master"
+            "/mm-vault-mutinynet/operator-master-ciphertext"
         );
         assert_eq!(settings.guest_log_group(), "/mm-vault-mutinynet/guest");
         let tasks = settings.background_tasks().unwrap().expect("tasks on");

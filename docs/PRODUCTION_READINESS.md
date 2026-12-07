@@ -406,6 +406,46 @@ reason, and tracked as R11 and R12, blockers before mainnet; the entries go when
   Change: migrate both crates (and the React Native client's workspace, which carries its own
   lock) to k256 0.14, in its own pull request, and drop the entry from `deny.toml`.
 
+- [ ] **R13 · Later · The phone's share passes through JavaScript (issue #22, hardening).** The
+  React Native package takes the 32 secret bytes from JS
+  (`clients/react-native/rust/vtxos-uniffi/src/lib.rs:216-236`), and the record is not secret
+  (`clients/react-native/rust/vtxos-client/src/core/keys.rs:127-171`), so code running in the
+  app's JS (a compromised dependency, a debug build) can copy the phone's share for good; while a
+  `Session` is open, any JS caller can sign through it. Not a blocker: the share alone signs
+  nothing, since the Vault's policy still decides, and matter-money derives these bytes from the
+  wallet seed it already keeps in JS (`matter-money: src/services/cosigner/index.ts:147`), which
+  spends ordinary funds without the enclave. Already in place: `Session.close()` drops the client
+  and its `Drop` zeroizes the share (`crates/enclave-auth/src/client.rs:331`). Change, once the
+  app keeps the seed out of JS: a native `open` that gets the secret itself, so JS holds only the
+  `Session`. A per-signature confirmation helps only if native code shows what is signed (the
+  phone sees sighashes).
+
+- [ ] **R14 · Blocker · The parent's role reads the operator master (issue #21).**
+  `runtime/src/keys/operator.rs` read it as an SSM SecureString with the instance role, so a
+  compromised host or a leaked role credential could compute every tenant's cosigner share; with
+  one phone's share that is a signature no policy saw, and the master cannot rotate. Decided
+  2026-12-07: take the issue's fix. Change: the master is kept only as KMS ciphertext
+  (`/<name>/operator-master-ciphertext`) under one key per environment whose policy allows
+  `Decrypt` only with a recipient attestation for approved PCR0 + PCR16 pairs; the runtime
+  checks what KMS releases against `ENCLAVE_OPERATOR_MASTER_SHA256` (measured), so a parent
+  cannot substitute a master of its own. Infra: the key, `deploy.sh` approving the published
+  release and the new one before each install, `operator-master.sh` sealing, and the host role
+  losing the SecureString. PCR0 changes.
+
+- [ ] **R15 · Blocker · A release's key pointer is unattested (issue #20).** Every check on a
+  release's KMS key (`keys/policy.rs`) is of the key as it is now. A key the parent's role created
+  open, generated a data key from in the clear, then locked with exactly the release policy passes
+  them all, so a pointer to it planted at `versions/<vid>/sealed-key` before the release's first
+  boot (or after its Object Lock lapses) gives the release a master secret the parent knows, and
+  with it the release's cache of tenant keys. Change: `mint` ends by having the NSM attest the
+  pointer's exact bytes (`user_data = sha256(domain ‖ pointer)`), and the record becomes
+  `[2, pointer, receipt]`; `open` requires the receipt to verify against the AWS Nitro root at its
+  own signing time and to carry this PCR0 and PCR16 before KMS is asked anything. A version-1 record
+  is refused, never re-minted. PCR0 changes, so each environment's next release is a new `vid` that
+  mints with a receipt; old releases' records are never read by it. Left: the receipt shows
+  origin, not freshness. Once a record's retention lapses, an earlier genuine record of the same
+  release can be put back (continuity, not secrecy).
+
 Verified sound, for the record: attestation binds `sha256(leaf) ‖ sha256(guest)` and the nonce
 (`serve/attest.rs:232-238`), header stripped on unattested responses, no resumed TLS sessions;
 PCR16 extended once and locked before any key is asked (`guest.rs:128-181`, `boot.rs:70-94`);
