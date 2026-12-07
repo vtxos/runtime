@@ -406,6 +406,20 @@ reason, and tracked as R11 and R12, blockers before mainnet; the entries go when
   Change: migrate both crates (and the React Native client's workspace, which carries its own
   lock) to k256 0.14, in its own pull request, and drop the entry from `deny.toml`.
 
+- [ ] **R13 · Later · The phone's share passes through JavaScript (issue #22, hardening).** The
+  React Native package takes the 32 secret bytes from JS
+  (`clients/react-native/rust/vtxos-uniffi/src/lib.rs:216-236`), and the record is not secret
+  (`clients/react-native/rust/vtxos-client/src/core/keys.rs:127-171`), so code running in the
+  app's JS (a compromised dependency, a debug build) can copy the phone's share for good; while a
+  `Session` is open, any JS caller can sign through it. Not a blocker: the share alone signs
+  nothing, since the Vault's policy still decides, and matter-money derives these bytes from the
+  wallet seed it already keeps in JS (`matter-money: src/services/cosigner/index.ts:147`), which
+  spends ordinary funds without the enclave. Already in place: `Session.close()` drops the client
+  and its `Drop` zeroizes the share (`crates/enclave-auth/src/client.rs:331`). Change, once the
+  app keeps the seed out of JS: a native `open` that gets the secret itself, so JS holds only the
+  `Session`. A per-signature confirmation helps only if native code shows what is signed (the
+  phone sees sighashes).
+
 Verified sound, for the record: attestation binds `sha256(leaf) ‖ sha256(guest)` and the nonce
 (`serve/attest.rs:232-238`), header stripped on unattested responses, no resumed TLS sessions;
 PCR16 extended once and locked before any key is asked (`guest.rs:128-181`, `boot.rs:70-94`);
