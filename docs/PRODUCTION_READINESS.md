@@ -277,42 +277,13 @@ the rehearsals in I5, GitHub tag protection in I8, and the `d2cee83` bypass in I
   between signing and `valid_at`; stale-exit UX after a background renewal; exit broadcast;
   boarding past `boardingExitDelay`; mainnet `GetInfo` values; clock skew.
 
-- [ ] **R13 · Blocker · The operator master is readable with the parent instance role (#21).**
-  `keys/operator.rs` reads `/<name>/operator-master` with `get_parameter().with_decryption(true)`
-  using the instance role's credentials. So the parent, or anyone holding its role, derives every
-  tenant's cosigner share (`signer/dkg.rs`, `signer/mod.rs`) outside the enclave, and the guest's
-  signing policy never runs. The master cannot rotate, because every share is sealed under it.
-  Change: hold the master as KMS ciphertext under a key that releases only to recipient
-  attestation (role + PCR0 + PCR16), decrypt with `Recipient` and accept only
-  `CiphertextForRecipient`, as the release key already does. Then take `ssm:GetParameter` and
-  `kms:Decrypt` on the plaintext parameter away from the role. Needs an owner decision on the
-  release hand-off: approve each release's PCRs in that key's policy, or have one release hand the
-  master to the next by attestation.
+- [ ] **R13 · Blocker · Operator master readable with the parent instance role.** See #21.
+- [ ] **R14 · Blocker · Release key pointer is unattested.** See #20.
+- [ ] **R15 · Blocker (client) · Passkey PRF output crosses the JS bridge.** See #22.
+- [ ] **R16 · Should (docs) · Any script on the passkey's RP ID gets the phone's share.** See #23.
 
-- [ ] **R14 · Blocker · The release key pointer is unattested (#20).** `boot.rs` resumes whenever
-  `versions/<vid>/sealed-key` exists, and `KmsAttestedKey::open` checks only the context, the key's
-  *current* state and the ciphertext hash. A key created open, used for a plaintext data key and
-  then locked passes every check, so a party that writes the pointer before a release's first
-  boot (or after its retention lapses) knows the master. The comment in `keys/kms.rs` (~L428)
-  still cites a "state-origin receipt" that no longer exists. Change: store an NSM attestation
-  with `user_data = sha256(pointer)` at genesis, verify it against this enclave's PCR0/PCR16 on
-  resume, extend the pointer's retention periodically, and fix the comment.
-
-- [ ] **R15 · Blocker (client) · The passkey PRF output crosses the JS bridge (#22).**
-  `Enclave.register`/`Enclave.open` in `clients/react-native/rust/vtxos-uniffi/src/lib.rs` take the PRF
-  bytes from JS, and with the stored record they are the phone's share. A malicious npm dependency,
-  OTA update or crash reporter captures them permanently. An open `Session` also signs for any JS
-  caller. Change: do the passkey assertion natively and pass the PRF straight to Rust, add native
-  confirmation for each `sign_round`, use short sessions, and zeroize on `Session.close()`.
-
-- [ ] **R16 · Should (docs) · Any script on the passkey's RP ID gets the phone's share (#23).**
-  `prf_salt()` is the fixed `sha256("vtxos/wallet/prf/v1")`. Change: require a dedicated RP ID
-  that serves no web content and has no other associated apps, and is never used for web login.
-  Optionally use a per-deployment salt. State the iCloud/Google account dependence in the client
-  docs.
-
-R13 with R15 or R16 gives both halves of the 2-of-2 key with no guest policy in the path: fix
-R13 first.
+R13–R16 are the 2026-12-07 security-review issues; detail, repro and proposed fixes live in each issue.
+R13 with R15 or R16 yields both halves of the 2-of-2 key with no guest policy in the path, so fix R13 first.
 
 Verified sound, for the record: output address derived from the group key and the caller's
 `signer_pk`/`exit_delay`/`network` (`renew.rs:244-251`); input ownership checked by exit delay
