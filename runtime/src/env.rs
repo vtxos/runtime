@@ -86,6 +86,22 @@ pub fn from_guest(component: &[u8]) -> anyhow::Result<Vec<(String, String)>> {
     Ok(settings)
 }
 
+/// The guest's settings with the deployment's guest secrets added (`crate::read_guest_secrets`).
+/// A secret the guest file also sets is refused: two answers to one question, one of them public.
+pub fn with_secrets(
+    mut settings: Vec<(String, String)>,
+    secrets: Vec<(String, String)>,
+) -> anyhow::Result<Vec<(String, String)>> {
+    for (name, value) in secrets {
+        anyhow::ensure!(
+            settings.iter().all(|(n, _)| *n != name),
+            "the guest file sets {name}, which the deployment hands the guest as a secret"
+        );
+        settings.push((name, value));
+    }
+    Ok(settings)
+}
+
 /// `component` with `settings` appended as its [`GUEST_SETTINGS_SECTION`] — what
 /// `tests/qemu/guest-env.py` writes, for tests that need a configured guest.
 #[cfg(any(test, feature = "testing"))]
@@ -167,5 +183,17 @@ mod tests {
             "a section past the end of the file"
         );
         assert!(from_guest(b"not wasm").is_err());
+    }
+
+    #[test]
+    fn a_secret_joins_the_settings_unless_the_file_sets_it_too() {
+        let file = vec![("ASP_URL".to_string(), "https://asp.example".to_string())];
+        let secret = vec![("TOKEN".to_string(), "t".to_string())];
+        assert_eq!(
+            with_secrets(file.clone(), secret.clone()).unwrap(),
+            [file.clone(), secret].concat()
+        );
+        let clash = vec![("ASP_URL".to_string(), "x".to_string())];
+        assert!(with_secrets(file, clash).is_err());
     }
 }

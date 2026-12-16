@@ -54,8 +54,9 @@ pub use guest::{fetch_guest, measure_guest, GuestSource, MAX_GUEST_BYTES};
 #[cfg(any(test, feature = "testing"))]
 pub use keys::StaticKey;
 pub use keys::{
-    open_key_source, open_operator_master, KeyPointer, KmsAttestedKey, KmsKeyConfig,
-    MasterKeyConfig, MasterKeySource, MasterKeySourceKind, OperatorMaster, SealedKey,
+    open_key_source, open_operator_master, parse_guest_secrets, read_guest_secrets, GuestSecret,
+    KeyPointer, KmsAttestedKey, KmsKeyConfig, MasterKeyConfig, MasterKeySource,
+    MasterKeySourceKind, OperatorMaster, SealedKey,
 };
 pub use linker::build_linker;
 pub use net::{bring_up, Network, NetworkConfig, NetworkMode, DEFAULT_GVFORWARDER};

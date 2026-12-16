@@ -279,6 +279,13 @@ struct Settings {
     /// of its own. Not a secret: the master is 32 random bytes. Required in a production build.
     operator_master_sha256: Option<String>,
 
+    /// The secrets this deployment hands its guest, `NAME=<sha256 hex>` pairs: each read at boot
+    /// from `/<name>/guest-secret/<NAME>` as KMS ciphertext only an approved release can have
+    /// decrypted, taken only if it hashes to what is named here, and added to the guest's
+    /// environment as `NAME`. A guest file is public, so a credential cannot be one of its
+    /// settings. Empty for none.
+    guest_secrets: Vec<enclave_runtime::GuestSecret>,
+
     /// The push application wake signals go through: an AWS End User Messaging Push
     /// application, whose FCM channel holds the Firebase credential.
     ///
@@ -484,6 +491,7 @@ impl Settings {
         read!(env, aws region: or("us-east-1"));
         read!(env, account_id: optional());
         read!(env, operator_master_sha256: optional());
+        read!(env, guest_secrets: parsed(Vec::new(), enclave_runtime::parse_guest_secrets));
         read!(env, push_app_id: optional());
         read!(env, guest_logs: flag());
         read!(env, xray: flag());
@@ -503,6 +511,7 @@ impl Settings {
             region,
             account_id,
             operator_master_sha256,
+            guest_secrets,
             push_app_id,
             guest_logs,
             xray,
@@ -837,6 +846,22 @@ async fn run() -> Result<enclave_runtime::GuestOutcome> {
         names = %env.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", "),
         "guest environment: the settings the guest file carries"
     );
+
+    // The deployment's guest secrets, now that this release can have KMS decrypt for it. A read
+    // or a check that fails stops the boot, as the key above would. Names only in the log.
+    let secrets = enclave_runtime::read_guest_secrets(
+        &settings.master_key_config()?,
+        entropy.clone(),
+        &settings.guest_secrets,
+    )
+    .await?;
+    if !secrets.is_empty() {
+        tracing::info!(
+            names = %secrets.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", "),
+            "guest environment: the deployment's guest secrets"
+        );
+    }
+    let env = enclave_runtime::env::with_secrets(env, secrets)?;
 
     /// Open the emulator's host to guests, but not the runtime's own services on it.
     ///

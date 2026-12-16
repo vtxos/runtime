@@ -23,8 +23,6 @@
 use std::sync::Arc;
 
 use anyhow::{bail, Context, Result};
-use aws_sdk_kms::primitives::Blob;
-use base64::Engine as _;
 use nitro_nsm::Nsm;
 use tokio::sync::OnceCell;
 use zeroize::Zeroizing;
@@ -93,34 +91,14 @@ impl OperatorMaster {
 impl Sealed {
     /// The parameter's ciphertext, decrypted by KMS for this enclave alone.
     async fn decrypt(&self) -> Result<Zeroizing<Vec<u8>>> {
-        let out = self
-            .ssm
-            .get_parameter()
-            .name(&self.parameter)
-            .send()
-            .await
-            .with_context(|| format!("reading SSM parameter {}", self.parameter))?;
-        let encoded = out
-            .parameter()
-            .and_then(|p| p.value())
-            .with_context(|| format!("SSM parameter {} has no value", self.parameter))?;
-        let ciphertext = base64::engine::general_purpose::STANDARD
-            .decode(encoded.trim())
-            .with_context(|| format!("SSM parameter {} is not base64", self.parameter))?;
-        let (key, recipient) = super::kms::recipient(self.nsm.as_ref())?;
-        let response = self
-            .kms
-            .decrypt()
-            .ciphertext_blob(Blob::new(ciphertext))
-            .recipient(recipient)
-            .send()
-            .await
-            .context("KMS Decrypt of the operator master with a Nitro recipient")?;
-        let for_recipient = response.ciphertext_for_recipient().context(
-            "KMS returned no CiphertextForRecipient for the operator master. The request reached \
-             KMS without a recipient attestation, which would have put the master in the clear.",
-        )?;
-        key.unwrap_ciphertext(for_recipient.as_ref())
+        super::sealed::read(
+            self.nsm.as_ref(),
+            &self.kms,
+            &self.ssm,
+            &self.parameter,
+            "the operator master",
+        )
+        .await
     }
 }
 
@@ -193,6 +171,7 @@ mod tests {
         use aws_sdk_kms::config::{BehaviorVersion, Credentials, Region};
         use aws_smithy_http_client::test_util::{ReplayEvent, StaticReplayClient};
         use aws_smithy_types::body::SdkBody;
+        use base64::Engine as _;
         use nitro_nsm::fake::FakeNsm;
         use serde_json::json;
 
