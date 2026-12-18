@@ -15,6 +15,8 @@ yanked = "deny"
 # (R12). Both are blockers before mainnet; the entries go when the upgrades land.
 # Eleven more wasmtime advisories came out on 2026-12-04 and were accepted on 2026-12-05 on the
 # same terms; they moved the upgrade's floor from 50.0.3 to 50.0.4.
+# Two more came out on 2026-12-17 and were accepted on 2026-12-18 on the same terms; they moved
+# the floor to 50.0.5.
 ignore = [
   # wasmtime
   { id = "RUSTSEC-2026-0222", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.10, 49.0.7 or 50.0.3 (R11, before mainnet)" },
@@ -39,6 +41,8 @@ ignore = [
   { id = "RUSTSEC-2026-0642", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.11, 50.0.4 or 51.0.1 (R11, before mainnet)" },
   { id = "RUSTSEC-2026-0646", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.11, 50.0.4 or 51.0.1 (R11, before mainnet)" },
   { id = "RUSTSEC-2026-0648", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.11, 50.0.4 or 51.0.1 (R11, before mainnet)" },
+  { id = "RUSTSEC-2026-0691", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.12, 50.0.5 or 51.0.2 (R11, before mainnet)" },
+  { id = "RUSTSEC-2026-0693", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.12, 50.0.5 or 51.0.2 (R11, before mainnet)" },
   # wasmtime-wasi
   { id = "RUSTSEC-2026-0188", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.10, 49.0.7 or 50.0.3 (R11, before mainnet)" },
   { id = "RUSTSEC-2026-0314", reason = "wasmtime 44 is unpatched; fixed in >= 48.0.10, 49.0.7 or 50.0.3 (R11, before mainnet)" },
