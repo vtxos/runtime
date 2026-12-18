@@ -385,6 +385,7 @@ Every setting is baked into the image and measured into PCR0, so changing one me
 | `ENCLAVE_BUCKET_PREFIX` | A key prefix inside the roots bucket |
 | `ENCLAVE_ID` | The filesystem id, which salts every key |
 | `ENCLAVE_OPERATOR_MASTER_SHA256` | The operator master's SHA-256, which the master KMS releases must match. Required |
+| `ENCLAVE_GUEST_SECRETS` | Secrets handed to the guest as environment variables, `NAME=<sha256 hex>` pairs: each read at boot from `/<name>/guest-secret/<NAME>` as KMS ciphertext only an approved release can have decrypted, and taken only if it hashes to what is named. Empty for none |
 | `ENCLAVE_ACCOUNT_ID` | The AWS account, which the task queue's URL and the scheduler role's ARN carry; needed only with `ENCLAVE_TASKS` |
 | `ENCLAVE_RELEASE` | This runtime release's number, written into every anchor; a pool last written by a higher one is refused |
 | `ENCLAVE_ROOT_RETENTION_SECS` | How long anchors and registry records are locked (one week by default) |

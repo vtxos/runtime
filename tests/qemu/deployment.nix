@@ -52,6 +52,12 @@
   # emulator's fixed master (flake.nix, `ENCLAVE_OPERATOR_MASTER`).
   operatorMasterSha256 = "4bb06f8e4e3a7715d201d573d0aa423762e55dabd61a2c02278fa56cc6d294e0";
 
+  # Optional, and none here: secrets handed to the guest as environment
+  # variables, `{ NAME = "<sha256 of its value>"; }`. Each is KMS ciphertext
+  # at `/<name>/guest-secret/<NAME>` in SSM, read at boot and taken only if it
+  # hashes to what is named (`ENCLAVE_GUEST_SECRETS`).
+  # guestSecrets = { };
+
   region = "us-east-1";
 
   # The AWS account's 12 digits, which the task queue's URL and the scheduler

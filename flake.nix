@@ -388,6 +388,14 @@
           # Registration is open: anyone who can reach the port may create a
           # tenant of their own. There is nothing to provision, and nothing an
           # image could leak by carrying it.
+        } // lib.optionalAttrs (deployment ? guestSecrets) {
+          # The secrets handed to the guest, by the SHA-256 each must have: KMS
+          # ciphertext at `/<name>/guest-secret/<NAME>` in SSM, for a credential
+          # a public guest file cannot carry. Only when the deployment names
+          # some, so an image without them has the settings it had.
+          ENCLAVE_GUEST_SECRETS = lib.concatStringsSep "," (
+            lib.mapAttrsToList (n: sha256: "${n}=${sha256}") deployment.guestSecrets
+          );
         };
       };
 

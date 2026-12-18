@@ -33,13 +33,16 @@
 //! every boot mode without hardware. It is not protection, and the image
 //! environment that selects it is measured, so PCR0 says which an enclave runs.
 
+mod guest_secrets;
 mod kms;
 mod operator;
 mod policy;
 mod recipient;
+mod sealed;
 #[cfg(any(test, feature = "testing"))]
 mod static_key;
 
+pub use guest_secrets::{parse_guest_secrets, read_guest_secrets, GuestSecret};
 pub use kms::{KeyPointer, KmsAttestedKey, KmsKeyConfig};
 pub use operator::OperatorMaster;
 #[cfg(any(test, feature = "testing"))]
