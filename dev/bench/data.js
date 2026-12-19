@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1796471837237,
+  "lastUpdate": 1797665494849,
   "repoUrl": "https://github.com/vtxos/runtime",
   "entries": {
     "Benchmark": [
@@ -785,6 +785,48 @@ window.BENCHMARK_DATA = {
             "name": "guest/dispatch/committing",
             "value": 1127319,
             "range": "± 86983",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "joshuaaruokhaitech@gmail.com",
+            "name": "Aruokhai Joshua",
+            "username": "aruokhai"
+          },
+          "committer": {
+            "email": "noreply@github.com",
+            "name": "GitHub",
+            "username": "web-flow"
+          },
+          "distinct": true,
+          "id": "5fa50cfa06b2260e324e0d9d1128e6d67e16e567",
+          "message": "Merge pull request #25 from vtxos/fix/attested-operator-master\n\nkeys: the operator master and each release's key pointer are attested (#21, #20)",
+          "timestamp": "2026-12-19T09:17:22+02:00",
+          "tree_id": "6e7fb8e724dc9b4849c2b9db2dff340cdd33d5f7",
+          "url": "https://github.com/vtxos/runtime/commit/5fa50cfa06b2260e324e0d9d1128e6d67e16e567"
+        },
+        "date": 1797665494066,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "guest/instantiate",
+            "value": 47470,
+            "range": "± 5184",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "guest/dispatch/trivial",
+            "value": 257196,
+            "range": "± 9478",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "guest/dispatch/committing",
+            "value": 1128928,
+            "range": "± 54844",
             "unit": "ns/iter"
           }
         ]
