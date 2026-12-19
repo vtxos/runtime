@@ -24,7 +24,10 @@
   #                                   create keys with that tag
   #   /<name>/master-key/…            each release's sealed master secret (SSM),
   #                                   under its id, sha256(pcr0 ‖ pcr16)
-  #   /<name>/operator-master         the operator's master (SSM SecureString)
+  #   /<name>/operator-master-ciphertext
+  #                                   the operator's master as KMS ciphertext
+  #                                   (SSM), under a key that releases it only
+  #                                   to approved PCR0 and PCR16 pairs
   #   /<name>/guest                   the guest output log group
   #   <name>                          the guest metrics namespace
   #   <name>-tasks, <name>-scheduler  the background tasks' table, queue and
@@ -42,6 +45,18 @@
   # from the store would mean trusting the store to say which key checks its
   # own signature.
   fsId = "00000000000000000000000000000000";
+
+  # The operator master's SHA-256. The runtime takes the master KMS releases
+  # only if it hashes to this, so the parent cannot hand it a master of its
+  # own. Not a secret: the master is 32 random bytes. This is the hash of the
+  # emulator's fixed master (flake.nix, `ENCLAVE_OPERATOR_MASTER`).
+  operatorMasterSha256 = "4bb06f8e4e3a7715d201d573d0aa423762e55dabd61a2c02278fa56cc6d294e0";
+
+  # Optional, and none here: secrets handed to the guest as environment
+  # variables, `{ NAME = "<sha256 of its value>"; }`. Each is KMS ciphertext
+  # at `/<name>/guest-secret/<NAME>` in SSM, read at boot and taken only if it
+  # hashes to what is named (`ENCLAVE_GUEST_SECRETS`).
+  # guestSecrets = { };
 
   region = "us-east-1";
 

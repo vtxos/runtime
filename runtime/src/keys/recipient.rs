@@ -351,7 +351,7 @@ fn octet_value(der: &[u8]) -> Result<&[u8]> {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use aws_lc_rs::cipher::{EncryptionContext, PaddedBlockEncryptingKey};
     use aws_lc_rs::rsa::{OaepPublicEncryptingKey, PublicEncryptingKey};
@@ -368,7 +368,7 @@ mod tests {
     /// from here, so the test has to construct the same structure and prove the
     /// unwrap recovers what went in.
     fn envelope(
-        recipient: &RecipientKey,
+        public_der: &[u8],
         payload: &[u8],
         content_type: ObjectIdentifier,
         key_alg: ObjectIdentifier,
@@ -389,7 +389,7 @@ mod tests {
             .unwrap();
 
         // The content-encryption key, to our public key.
-        let public = PublicEncryptingKey::from_der(recipient.public_key_der()).unwrap();
+        let public = PublicEncryptingKey::from_der(public_der).unwrap();
         let oaep = OaepPublicEncryptingKey::new(public).unwrap();
         let mut wrapped = vec![0u8; oaep.key_size_bytes()];
         let wrapped_len = oaep
@@ -451,8 +451,14 @@ mod tests {
     }
 
     fn well_formed(recipient: &RecipientKey, payload: &[u8]) -> Vec<u8> {
+        for_recipient(recipient.public_key_der(), payload)
+    }
+
+    /// What KMS answers a request whose recipient key is `public_der`: `payload`, encrypted to
+    /// it. For tests elsewhere that stand in for KMS.
+    pub(crate) fn for_recipient(public_der: &[u8], payload: &[u8]) -> Vec<u8> {
         envelope(
-            recipient,
+            public_der,
             payload,
             ID_DATA,
             ID_RSAES_OAEP,
@@ -555,7 +561,14 @@ mod tests {
     #[test]
     fn more_than_one_recipient_is_refused() {
         let key = RecipientKey::generate().unwrap();
-        let bytes = envelope(&key, b"secret", ID_DATA, ID_RSAES_OAEP, ID_AES_256_CBC, 2);
+        let bytes = envelope(
+            key.public_key_der(),
+            b"secret",
+            ID_DATA,
+            ID_RSAES_OAEP,
+            ID_AES_256_CBC,
+            2,
+        );
         let err = key.unwrap_ciphertext(&bytes).unwrap_err().to_string();
         assert!(err.contains("exactly one"), "unexpected error: {err}");
     }
@@ -565,7 +578,14 @@ mod tests {
         let key = RecipientKey::generate().unwrap();
         // rsaEncryption — PKCS#1 v1.5, not OAEP.
         let pkcs1 = ObjectIdentifier::new_unwrap("1.2.840.113549.1.1.1");
-        let bytes = envelope(&key, b"secret", ID_DATA, pkcs1, ID_AES_256_CBC, 1);
+        let bytes = envelope(
+            key.public_key_der(),
+            b"secret",
+            ID_DATA,
+            pkcs1,
+            ID_AES_256_CBC,
+            1,
+        );
         let err = key.unwrap_ciphertext(&bytes).unwrap_err().to_string();
         assert!(err.contains("RSAES-OAEP"), "unexpected error: {err}");
     }
@@ -575,7 +595,14 @@ mod tests {
         let key = RecipientKey::generate().unwrap();
         // aes128-CBC: the right shape, the wrong strength.
         let aes128 = ObjectIdentifier::new_unwrap("2.16.840.1.101.3.4.1.2");
-        let bytes = envelope(&key, b"secret", ID_DATA, ID_RSAES_OAEP, aes128, 1);
+        let bytes = envelope(
+            key.public_key_der(),
+            b"secret",
+            ID_DATA,
+            ID_RSAES_OAEP,
+            aes128,
+            1,
+        );
         let err = key.unwrap_ciphertext(&bytes).unwrap_err().to_string();
         assert!(err.contains("AES-256-CBC"), "unexpected error: {err}");
     }
@@ -584,7 +611,7 @@ mod tests {
     fn an_unexpected_inner_content_type_is_refused() {
         let key = RecipientKey::generate().unwrap();
         let bytes = envelope(
-            &key,
+            key.public_key_der(),
             b"secret",
             ID_ENVELOPED_DATA,
             ID_RSAES_OAEP,

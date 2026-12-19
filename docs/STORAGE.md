@@ -156,8 +156,8 @@ A release is a runtime image and a guest: one PCR0 and one PCR16. Boot reads bot
 
 | Observed | Outcome |
 |---|---|
-| None | **Version genesis.** Create the release's KMS key, with its final policy, mint the release's master secret under it, and write its sealed form once. That write is the release's lease: of two first boots, one wins. |
-| Present | **Version resume.** Open it; KMS releases it only to this pair. |
+| None | **Version genesis.** Create the release's KMS key, with its final policy, mint the release's master secret under it, and write its sealed form once: the pointer and the NSM's receipt for it, one record. That write is the release's lease: of two first boots, one wins, and the other stops without using what it minted. |
+| Present | **Version resume.** Check the receipt (AWS Nitro root, this PCR0 and PCR16, these pointer bytes), then open it; KMS releases it only to this pair. A record without a receipt is refused, and nothing is minted in its place. |
 
 Then the disk is brought up and the tenants whose keys this release kept are attached. No other pool is touched until its owner signs in.
 
