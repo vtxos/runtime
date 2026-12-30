@@ -112,6 +112,8 @@ pub struct RequestVerifyRequest {
     pub challenge_id: String,
     /// `X`, compressed and even-Y, hex: as sent to `request/options`.
     pub group_key: String,
+    /// `id_w`, hex, 32 bytes: which share of the wallet key signs this. A key may have several.
+    pub wallet: String,
     pub method: String,
     pub path: String,
     #[serde(default)]
@@ -140,6 +142,42 @@ impl std::fmt::Debug for TokenResponse {
             .field("expires_in_secs", &self.expires_in_secs)
             .finish_non_exhaustive()
     }
+}
+
+/// Where another share is added. Its challenge is `request/options`' for a `POST` here.
+pub const ADD_SHARE_PATH: &str = "/auth/shares/add";
+
+/// `shares/add`: another share of the wallet key, approved by one there is.
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AddShareRequest {
+    pub challenge_id: String,
+    /// `X`, compressed and even-Y, hex: as sent to `request/options`.
+    pub group_key: String,
+    /// `id_w`, hex, 32 bytes: the share that approves.
+    pub wallet: String,
+    /// `Y_n`, compressed, hex: the new share's public point.
+    pub share: String,
+    /// `d`, hex, 32 bytes ([`threshold::reshare::offer`]). Secret: with the approving share it
+    /// gives the new one.
+    pub offset: String,
+    /// Hex, 64 bytes: BIP-340 by the approving share over [`crate::approval::add_share`].
+    pub signature: String,
+}
+
+// Redacting Debug: `offset` is secret.
+impl std::fmt::Debug for AddShareRequest {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("AddShareRequest")
+            .field("share", &self.share)
+            .finish_non_exhaustive()
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct AddShareResponse {
+    /// `Y_c'`, compressed, hex: the runtime's verifying share in the new pair.
+    pub runtime_share: String,
 }
 
 /// An ECDH partial on the wire ([`threshold::ecdh`]): compressed points and a scalar, hex.

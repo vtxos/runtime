@@ -13,7 +13,8 @@ use base64::Engine as _;
 use bytes::Bytes;
 use enclave_auth::client::{runtime_identifier, Client, Registering};
 use enclave_auth::wire::{
-    RegisterVerifyResponse, RequestOptionsRequest, RequestOptionsResponse, TokenResponse,
+    AddShareResponse, RegisterVerifyResponse, RequestOptionsRequest, RequestOptionsResponse,
+    TokenResponse, ADD_SHARE_PATH,
 };
 use http::{header, Method, Request, Uri};
 use http_body_util::{BodyExt, Full};
@@ -195,6 +196,28 @@ impl Enclave {
         let answer: TokenResponse = connection.post("/auth/request/verify", &body).await?;
         sign_in.finish(&answer).map_err(Error::Protocol)?;
         Ok((connection, answer.token))
+    }
+
+    /// Give `client`'s key another share, approved with the one it holds: an attested options
+    /// call, then the new share's public half on the same connection. Returns the new share's
+    /// client, which [`crate::core::share::encode`] stores; `client` goes on as before.
+    ///
+    /// A failure may still have added the share, if only the answer was lost. Nobody then holds
+    /// it, so it does nothing, and calling again adds another.
+    pub async fn add_share(&self, client: &Client) -> Result<Client> {
+        let connection = self.connection().await?;
+        let (options, certificate) = connection
+            .attested(
+                "/auth/request/options",
+                &client.options("POST", ADD_SHARE_PATH, None),
+                &self.pins,
+            )
+            .await?;
+        let (body, pending) = client
+            .add_share(&options, &certificate, &mut OsRng)
+            .map_err(Error::Protocol)?;
+        let answer: AddShareResponse = connection.post(ADD_SHARE_PATH, &body).await?;
+        pending.finish(&answer).map_err(Error::Protocol)
     }
 }
 

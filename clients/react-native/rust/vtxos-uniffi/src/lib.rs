@@ -1,12 +1,14 @@
 //! vtxos for React Native: [`vtxos_client`], exported through UniFFI.
 //!
-//! Two things, and nothing about what an enclave's policy says:
+//! Three things, and nothing about what an enclave's policy says:
 //!
 //! - **The key.** The app holds a passkey, whose PRF output it passes in at each use, and a
 //!   [`WalletRecord`], which [`Enclave::register`] returns and is useless without the passkey.
 //!   From them [`Enclave::open`] rebuilds the phone's share, which lives in an open [`Session`]
 //!   until [`Session::close`], and [`Session::sign_round`] makes the phone's half of a signature
 //!   with it.
+//! - **Another share.** [`Session::add_share`] gives the key a second share for the app to keep
+//!   somewhere else, and [`Enclave::open_share`] opens a [`Session`] from it alone.
 //! - **Calls.** A [`Session`] calls any method the enclave serves, with bytes it does not look
 //!   inside, one message each way or as a [`Stream`].
 //!
@@ -20,7 +22,7 @@ use std::future::Future;
 use std::sync::{Arc, LazyLock, Mutex};
 use std::time::Duration;
 
-use vtxos_client::core::{frost, keys};
+use vtxos_client::core::{frost, keys, share};
 use vtxos_client::net;
 
 uniffi::setup_scaffolding!();
@@ -169,6 +171,29 @@ pub fn decode_record(json: String) -> Result<WalletRecord, VtxosError> {
         .map_err(|e| invalid(format!("not a wallet record: {e}")))
 }
 
+/// What an added share says of its key: the public values an app uses beside a [`Session`]. Hex.
+#[derive(uniffi::Record, Debug, Clone, PartialEq, Eq)]
+pub struct ShareInfo {
+    /// The same for every share of one key.
+    pub group_key: String,
+    pub tenant_id: String,
+    /// This share's own identifier.
+    pub identifier: String,
+    pub runtime_identifier: String,
+}
+
+/// Read an added share's public values. No network: it does not say the enclave knows the share.
+#[uniffi::export]
+pub fn describe_share(share: Vec<u8>) -> Result<ShareInfo, VtxosError> {
+    let client = share::decode(share)?;
+    Ok(ShareInfo {
+        group_key: hex::encode(client.group_key()),
+        tenant_id: hex::encode(client.tenant()),
+        identifier: hex::encode(client.key_package().identifier.serialize()),
+        runtime_identifier: hex::encode(client.runtime().serialize()),
+    })
+}
+
 fn prf(output: &[u8]) -> Result<[u8; 32], VtxosError> {
     output
         .try_into()
@@ -228,12 +253,24 @@ impl Enclave {
         prf_output: Vec<u8>,
     ) -> Result<Arc<Session>, VtxosError> {
         let client = keys::WalletRecord::from(record).open(&prf(&prf_output)?)?;
-        Ok(Arc::new(Session {
+        Ok(self.session(client))
+    }
+
+    /// Open a session from an added share alone: the bytes [`Session::add_share`] returned, on any
+    /// phone. No network.
+    pub fn open_share(&self, share: Vec<u8>) -> Result<Arc<Session>, VtxosError> {
+        Ok(self.session(share::decode(share)?))
+    }
+}
+
+impl Enclave {
+    fn session(&self, client: share::Client) -> Arc<Session> {
+        Arc::new(Session {
             inner: Mutex::new(Some(Arc::new(net::Session::new(
                 self.inner.clone(),
                 client,
             )))),
-        }))
+        })
     }
 }
 
@@ -261,6 +298,17 @@ impl Session {
     pub async fn call(&self, method: String, request: Vec<u8>) -> Result<Vec<u8>, VtxosError> {
         let session = self.get()?;
         run(async move { Ok(session.call(&method, &request).await?) }).await
+    }
+
+    /// Give the key another share, for the app to keep somewhere else: 96 bytes, and all that
+    /// [`Enclave::open_share`] needs. This session's own share goes on as before, and nothing can
+    /// take the new one away again.
+    ///
+    /// **The bytes hold the share itself, and no checksum.** Encrypt them, with a cipher that
+    /// detects a changed byte, before they are stored anywhere.
+    pub async fn add_share(&self) -> Result<Vec<u8>, VtxosError> {
+        let session = self.get()?;
+        run(async move { Ok(share::encode(&session.add_share().await?).to_vec()) }).await
     }
 
     /// Open `method` for messages both ways.

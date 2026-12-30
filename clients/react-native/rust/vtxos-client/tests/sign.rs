@@ -16,6 +16,7 @@ use std::sync::Arc;
 use bitcoin::secp256k1::{schnorr, Message, Secp256k1, XOnlyPublicKey};
 use common::{harness, pins};
 use vtxos_client::core::frost::{answer, Commitment};
+use vtxos_client::core::share;
 use vtxos_client::net::{Enclave, Session};
 
 #[tokio::test(flavor = "multi_thread")]
@@ -25,7 +26,22 @@ async fn a_stream_and_the_phones_half_make_a_signature_with_a_guest() {
     let enclave = Arc::new(Enclave::new(&h.url(), &pins(&h)).unwrap());
     let prf = [0x42; 32];
     let record = enclave.register(&prf).await.expect("registered");
-    let session = Session::new(enclave, record.open(&prf).expect("the passkey opens it"));
+    let session = Session::new(
+        enclave.clone(),
+        record.open(&prf).expect("the passkey opens it"),
+    );
+    sign(&session, &record.group_key).await;
+
+    // Another share of the key signs for the same key, stored and read back, and so does the
+    // first after it.
+    let added = share::encode(&session.add_share().await.expect("added"));
+    let added = Session::new(enclave, share::decode(added.to_vec()).expect("stored"));
+    sign(&added, &record.group_key).await;
+    sign(&session, &record.group_key).await;
+}
+
+/// The conversation: one signature with `session`'s share, under `group_key`.
+async fn sign(session: &Session, group_key: &str) {
     let message = vec![0x5a; 32];
 
     let stream = session
@@ -62,7 +78,7 @@ async fn a_stream_and_the_phones_half_make_a_signature_with_a_guest() {
     assert_eq!(stream.next().await.unwrap(), None);
 
     // It is a BIP-340 signature over the message, under the wallet's key.
-    let group_key = hex::decode(&record.group_key).unwrap();
+    let group_key = hex::decode(group_key).unwrap();
     Secp256k1::verification_only()
         .verify_schnorr(
             &schnorr::Signature::from_slice(&signature).expect("64 bytes"),

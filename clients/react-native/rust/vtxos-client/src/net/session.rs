@@ -50,6 +50,11 @@ impl Session {
         &self.client
     }
 
+    /// Another share of the open key ([`Enclave::add_share`]).
+    pub async fn add_share(&self) -> Result<Client> {
+        self.enclave.add_share(&self.client).await
+    }
+
     /// One message each way: `request` to `method`, and its one reply.
     pub async fn call(&self, method: &str, request: &[u8]) -> Result<Vec<u8>> {
         let stream = self.stream(method).await?;

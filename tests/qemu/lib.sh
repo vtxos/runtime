@@ -385,9 +385,10 @@ enclave_measure_substitute() {
 # tenant cannot see another's data.
 #
 # `WALLET_ARGS` is empty until the enclave has booted and reported the root its
-# documents chain to — see `enclave_trust_root`. Both functions read it at call
+# documents chain to — see `enclave_trust_root`. These functions read it at call
 # time for that reason, and because each reboot mints a new chain.
 signed()  { "$WALLET" --url "https://127.0.0.1:$HTTPS_PORT" --state "$RUNDIR/alice.json" "${WALLET_ARGS[@]}" "$@"; }
+signed_card() { "$WALLET" --url "https://127.0.0.1:$HTTPS_PORT" --state "$RUNDIR/alice-card.json" "${WALLET_ARGS[@]}" "$@"; }
 signed2() { "$WALLET" --url "https://127.0.0.1:$HTTPS_PORT" --state "$RUNDIR/bob.json"   "${WALLET_ARGS[@]}" "$@"; }
 
 # ---------------------------------------------------------------------------

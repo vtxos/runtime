@@ -93,7 +93,7 @@ say "2/8  a wallet registers and its signed requests reach the guest"
 # Registration is the wallet key's DKG, in two calls, and it ends with the
 # tenant's pool created under the key the two shares derive. Its first answer
 # is attested; the proof is kept for leg 3.
-rm -rf "$RUNDIR/alice.json" "$RUNDIR/bob.json" "$RUNDIR/proof-register"
+rm -rf "$RUNDIR/alice.json" "$RUNDIR/alice-card.json" "$RUNDIR/bob.json" "$RUNDIR/proof-register"
 signed --dump-proof "$RUNDIR/proof-register" enrol >/dev/null || fail "registration failed"
 
 first="$(signed get --path /counter)" || fail "no answer from the guest"
@@ -225,6 +225,13 @@ b_sees="$(signed2 get --path /files/who.txt)"
 echo "alice reads: $a_sees / bob reads: $b_sees"
 [[ "$a_sees" == "alice" && "$b_sees" == "bob" ]] \
     || fail "one tenant read another's file (alice=$a_sees bob=$b_sees)"
+
+# Another share of alice's key, kept in a file of its own, is alice: her tenant,
+# her files. Leg 7 has it open her pool on the next boot.
+signed add-share --to "$RUNDIR/alice-card.json" >/dev/null || fail "adding a share was refused"
+card_sees="$(signed_card get --path /files/who.txt)" || fail "the added share could not sign in"
+echo "alice's second share reads: $card_sees"
+[[ "$card_sees" == "alice" ]] || fail "an added share reached another tenant ($card_sees)"
 
 say "5b/8 an approval for one route does not authorize another"
 # The property the interaction token exists for. A token names the interaction
@@ -468,6 +475,15 @@ echo "restart $second_version"
 [[ "$first_version" == "$second_version" ]] \
     || fail "the release id changed across a restart"
 
+# The added share's record outlived the boot that wrote it, and so did the first.
+wait_for_https || fail "the enclave never answered HTTPS after a restart"
+card_sees="$(signed_card get --path /files/who.txt)" \
+    || fail "the added share could not sign in after a restart"
+a_sees="$(signed get --path /files/who.txt)" || fail "alice could not sign in after a restart"
+echo "after the restart, alice's shares read: $a_sees and $card_sees"
+[[ "$a_sees" == "alice" && "$card_sees" == "alice" ]] \
+    || fail "a share lost its tenant across a restart (first=$a_sees added=$card_sees)"
+
 # ---------------------------------------------------------------------------
 # 8/8 — a substituted guest.
 # ---------------------------------------------------------------------------
@@ -546,6 +562,8 @@ cat <<EOF
   an approval for one route did not authorize another
   every request got a fresh instance, and no two tenants shared one
   one tenant could not read another's file
+  a second share added to a wallet's key reached that wallet's own data, before
+    and after a restart
   guest stdout and stderr arrived framed and marked as untrusted
   work approved by one interaction ran later, for its owner alone, with no
     second approval signed

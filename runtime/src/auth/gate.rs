@@ -32,11 +32,14 @@ pub const AUTH_HEADERS: [&str; 1] = [AUTHORIZATION_HEADER];
 const MAX_TOKEN_CHARS: usize = 128;
 
 /// What a client is known as, once it has proved it.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Verified {
     /// Sixteen bytes, derived from the wallet's group key by [`crate::tenant::tenant_of`] and
     /// naming the tenant's pool. It is not a secret and nothing derives a key from it.
     pub tenant_id: [u8; 16],
+    /// The FROST identifier of the wallet share that signed: which pair of the tenant's key the
+    /// interaction signs with.
+    pub wallet: [u8; 32],
 }
 
 /// Why a client did not get past the gate, or did not get a token.
@@ -54,6 +57,8 @@ pub enum Denied {
     Token(TokenError),
     /// No such tenant, or it has been revoked.
     UnknownTenant,
+    /// The tenant's wallet key has no such share.
+    UnknownShare,
     /// The signature did not verify against the tenant's verifying share: a wrong share, a
     /// changed request, or one signed for another enclave's certificate.
     Signature,
@@ -80,6 +85,7 @@ impl std::fmt::Display for Denied {
             Denied::Malformed(e) => write!(f, "malformed: {e}"),
             Denied::Token(e) => write!(f, "{e}"),
             Denied::UnknownTenant => write!(f, "unknown or revoked tenant"),
+            Denied::UnknownShare => write!(f, "no such share of the tenant's wallet key"),
             Denied::Signature => write!(f, "the signature did not verify"),
             Denied::Proof => write!(f, "the ECDH partial's proof did not verify"),
             Denied::Challenge(e) => write!(f, "{e}"),
@@ -116,11 +122,11 @@ impl Gate {
     pub fn grant(
         &self,
         token: &[u8],
-        tenant_id: [u8; 16],
+        who: Verified,
         scope: InteractionScope,
     ) -> Result<std::time::Duration, Denied> {
         self.tokens
-            .issue(token, tenant_id, scope)
+            .issue(token, who, scope)
             .map_err(Denied::Token)?;
         Ok(self.tokens.ttl())
     }
@@ -145,12 +151,9 @@ impl Gate {
 
         let arrived_as =
             InteractionScope::new(req.method().as_str(), req.uri().path(), req.uri().query());
-        let tenant_id = self
-            .tokens
+        self.tokens
             .redeem(offered.as_bytes(), &arrived_as)
-            .map_err(Denied::Token)?;
-
-        Ok(Verified { tenant_id })
+            .map_err(Denied::Token)
     }
 }
 
@@ -159,7 +162,10 @@ mod tests {
     use super::*;
     use bytes::Bytes;
 
-    const TENANT: [u8; 16] = [7; 16];
+    const WHO: Verified = Verified {
+        tenant_id: [7; 16],
+        wallet: [1; 32],
+    };
 
     fn gate_with(token: &[u8], method: &str, path: &str) -> Gate {
         let gate = Gate::new(TokenStore::new(
@@ -170,7 +176,7 @@ mod tests {
             Some((p, q)) => (p, Some(q)),
             None => (path, None),
         };
-        gate.grant(token, TENANT, InteractionScope::new(method, path, query))
+        gate.grant(token, WHO, InteractionScope::new(method, path, query))
             .unwrap();
         gate
     }
@@ -197,7 +203,7 @@ mod tests {
     fn a_token_admits_one_interaction() {
         let gate = gate_with(b"a-token", "POST", "/sign");
         let req = bearer("POST", "/sign", b"pay alice", b"a-token");
-        assert_eq!(gate.redeem(&req).unwrap().tenant_id, TENANT);
+        assert_eq!(gate.redeem(&req).unwrap(), WHO);
 
         let again = bearer("POST", "/sign", b"pay alice", b"a-token");
         assert!(

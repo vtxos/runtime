@@ -15,16 +15,18 @@ use threshold::auth::AuthSigner;
 use threshold::dkg::{self, Round1Package, Round1SecretPackage, Round2Package};
 use threshold::ecdh::{Partial, Session};
 use threshold::identifier::Identifier;
-use threshold::keys::{KeyPackage, PublicKeyPackage};
+use threshold::keys::{KeyPackage, PublicKeyPackage, VerifyingKey};
+use threshold::point;
 use threshold::random::mod_n_random;
+use threshold::reshare;
 use threshold::scalar::scalar_to_bytes;
 use zeroize::{Zeroize, Zeroizing};
 
 use crate::approval;
 use crate::wire::{
-    RegisterOptionsRequest, RegisterOptionsResponse, RegisterVerifyRequest, RegisterVerifyResponse,
-    RequestOptionsRequest, RequestOptionsResponse, RequestVerifyRequest, TokenResponse,
-    WalletCommitment, WalletDeal, WirePartial,
+    AddShareRequest, AddShareResponse, RegisterOptionsRequest, RegisterOptionsResponse,
+    RegisterVerifyRequest, RegisterVerifyResponse, RequestOptionsRequest, RequestOptionsResponse,
+    RequestVerifyRequest, TokenResponse, WalletCommitment, WalletDeal, WirePartial,
 };
 
 /// A registration under way: the wallet, committed and not yet dealt.
@@ -276,6 +278,7 @@ impl Client {
         let body = RequestVerifyRequest {
             challenge_id: options.challenge_id.clone(),
             group_key: hex::encode(self.group_key()),
+            wallet: hex::encode(self.key.identifier.serialize()),
             method,
             path: path.to_string(),
             query: query.map(str::to_string),
@@ -289,6 +292,60 @@ impl Client {
                 session,
             },
         ))
+    }
+
+    /// A client from a share alone, with the key it is a share of and the runtime's identifier:
+    /// what an added share needs to be used. Everything else follows ([`reshare::from_share`]).
+    ///
+    /// Any scalar gives a client. One that is not a share of `group` is refused by the runtime,
+    /// at its first sign-in.
+    pub fn from_share(
+        group: VerifyingKey,
+        runtime: Identifier,
+        share: Scalar,
+    ) -> Result<Self, String> {
+        let (key, runtime_share) =
+            reshare::from_share(group, &runtime, share).map_err(|e| e.to_string())?;
+        Ok(Self::new(key, runtime, runtime_share))
+    }
+
+    /// `shares/add`'s body: a new random share of this key, approved by this one. `options` is
+    /// `request/options`' answer for a `POST` to [`crate::wire::ADD_SHARE_PATH`].
+    pub fn add_share(
+        &self,
+        options: &RequestOptionsResponse,
+        certificate: &[u8; 32],
+        rng: &mut (impl RngCore + CryptoRng),
+    ) -> Result<(AddShareRequest, PendingShare), String> {
+        let ticket = decode_ticket(&options.challenge_id)?;
+        let (key, offset) =
+            reshare::offer(&self.key, &self.runtime, rng).map_err(|e| e.to_string())?;
+        // The client this will be, whose check of the runtime's answer is that it is the share
+        // worked out here.
+        let client = Self::from_share(
+            key.verifying_key.clone(),
+            self.runtime.clone(),
+            key.secret_share,
+        )?;
+        let share = point::serialize_compressed(&key.verifying_share);
+        let offset = Zeroizing::new(scalar_to_bytes(&offset));
+        let message = approval::add_share(
+            &ticket,
+            &self.group_key(),
+            &self.key.identifier.serialize(),
+            certificate,
+            &share,
+            &offset,
+        );
+        let body = AddShareRequest {
+            challenge_id: options.challenge_id.clone(),
+            group_key: hex::encode(self.group_key()),
+            wallet: hex::encode(self.key.identifier.serialize()),
+            share: hex::encode(share),
+            offset: hex::encode(offset),
+            signature: hex::encode(self.sign(&message)),
+        };
+        Ok((body, PendingShare { client }))
     }
 
     /// BIP-340 with the wallet's share.
@@ -340,6 +397,24 @@ impl std::fmt::Debug for Client {
         f.debug_struct("Client")
             .field("group_key", &hex::encode(self.group_key()))
             .finish_non_exhaustive()
+    }
+}
+
+/// A share sent to be added, waiting for the runtime's answer.
+pub struct PendingShare {
+    client: Client,
+}
+
+impl PendingShare {
+    /// The new share's client. Refused unless the runtime's half is the one that makes this
+    /// share a share of the same key.
+    pub fn finish(self, answer: &AddShareResponse) -> Result<Client, String> {
+        if answer.runtime_share
+            != hex::encode(point::serialize_compressed(&self.client.runtime_share))
+        {
+            return Err("the runtime made another share".into());
+        }
+        Ok(self.client)
     }
 }
 

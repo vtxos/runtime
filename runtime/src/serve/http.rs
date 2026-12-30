@@ -603,11 +603,44 @@ impl ServeHandle {
     /// answer the question. It is **not** a way around the gate: with one
     /// configured, [`serve_connection`] spends a token before it gets here and
     /// there is no path that reaches a guest without one.
+    ///
+    /// Nobody signed in here, so the guest cannot sign: that is
+    /// [`Self::handle_signed_in`].
     pub async fn handle<B>(
+        &self,
+        scheme: Scheme,
+        req: hyper::Request<B>,
+        tenant: Option<&[u8; 16]>,
+    ) -> Result<hyper::Response<HyperOutgoingBody>>
+    where
+        B: hyper::body::Body<Data = bytes::Bytes> + Send + Unpin + 'static,
+        B::Error: Into<wasmtime_wasi_http::p2::bindings::http::types::ErrorCode>,
+    {
+        self.dispatch(scheme, req, tenant, None).await
+    }
+
+    /// [`Self::handle`] for a client that spent a token: its guest may sign, with the pair of the
+    /// tenant's key whose wallet share signed in.
+    pub async fn handle_signed_in<B>(
+        &self,
+        scheme: Scheme,
+        req: hyper::Request<B>,
+        who: &crate::auth::Verified,
+    ) -> Result<hyper::Response<HyperOutgoingBody>>
+    where
+        B: hyper::body::Body<Data = bytes::Bytes> + Send + Unpin + 'static,
+        B::Error: Into<wasmtime_wasi_http::p2::bindings::http::types::ErrorCode>,
+    {
+        self.dispatch(scheme, req, Some(&who.tenant_id), Some(who.wallet))
+            .await
+    }
+
+    async fn dispatch<B>(
         &self,
         scheme: Scheme,
         mut req: hyper::Request<B>,
         tenant: Option<&[u8; 16]>,
+        wallet: Option<[u8; 32]>,
     ) -> Result<hyper::Response<HyperOutgoingBody>>
     where
         B: hyper::body::Body<Data = bytes::Bytes> + Send + Unpin + 'static,
@@ -648,7 +681,8 @@ impl ServeHandle {
         // rather than merely to have produced headers.
         match (&self.tenancy, tenant) {
             (Some(tenancy), Some(tenant)) => {
-                self.in_tenant(tenancy.clone(), *tenant, scheme, req).await
+                self.in_tenant(tenancy.clone(), *tenant, wallet, scheme, req)
+                    .await
             }
             // No tenant resolved. Either the deployment configured no gate, or
             // the caller reached a path that does not identify itself — and
@@ -670,6 +704,7 @@ impl ServeHandle {
         &self,
         tenancy: Arc<Tenancy>,
         tenant_id: [u8; 16],
+        wallet: Option<[u8; 32]>,
         scheme: Scheme,
         req: hyper::Request<B>,
     ) -> Result<hyper::Response<HyperOutgoingBody>>
@@ -722,12 +757,13 @@ impl ServeHandle {
         // Here and nowhere else: signing needs the wallet's half of each round,
         // so its owner connected.
         instance.store.data_mut().signer =
-            self.signer_keys
-                .as_ref()
-                .map(|keys| crate::signer::SignerContext {
+            self.signer_keys.as_ref().zip(wallet).map(|(keys, wallet)| {
+                crate::signer::SignerContext {
                     keys: keys.clone(),
                     tenant: tenant_id,
-                });
+                    wallet,
+                }
+            });
         let progress = instance.progress.clone();
         // Wrapped before it becomes the guest's, which is the last point the
         // runtime holds it.
@@ -1706,9 +1742,7 @@ async fn route(
                             .boxed_unsync();
                         let rebuilt = rebuilt.body(body).expect("request is well formed");
                         return Ok((
-                            guest
-                                .handle(scheme, rebuilt, Some(&verified.tenant_id))
-                                .await?,
+                            guest.handle_signed_in(scheme, rebuilt, &verified).await?,
                             false,
                         ));
                     }

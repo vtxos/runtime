@@ -19,6 +19,8 @@ pub mod point;
 pub mod polynomial;
 #[cfg(feature = "std")]
 pub mod random;
+#[cfg(feature = "std")]
+pub mod reshare;
 pub mod scalar;
 pub mod signature;
 pub mod signing;

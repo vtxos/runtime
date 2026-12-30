@@ -874,6 +874,20 @@ async fn the_wallet_client_binary_drives_the_gate() {
     .await;
     assert!(!ok, "the substituted request reached the filesystem");
 
+    // Another share of the same key reaches the same data: the counter goes on.
+    let card = client_state("card");
+    let to = card.display().to_string();
+    let (ok, _, err) = run(vec!["add-share".into(), "--to".into(), to]).await;
+    assert!(ok, "adding a share failed: {err}");
+    let counter = || vec!["get".into(), "--path".into(), "/counter".into()];
+    let (ok, body, err) = client(&h, &card, counter()).await;
+    assert!(ok, "the added share could not sign in: {err}");
+    assert_eq!(body.trim(), "2", "the added share reached other data");
+    let (ok, body, _) = run(counter()).await;
+    assert!(ok, "the first share stopped working");
+    assert_eq!(body.trim(), "3");
+
+    let _ = std::fs::remove_file(&card);
     let _ = std::fs::remove_file(&state);
 }
 

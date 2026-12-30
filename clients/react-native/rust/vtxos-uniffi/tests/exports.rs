@@ -8,7 +8,9 @@
 
 use base64::Engine as _;
 use enclave_runtime::testing::Enclave as Harness;
-use vtxos_uniffi::{decode_record, encode_record, prf_salt, Enclave, Pins, VtxosError};
+use vtxos_uniffi::{
+    decode_record, describe_share, encode_record, prf_salt, Enclave, Pins, VtxosError,
+};
 
 /// The runtime serving the echo guest: `GUEST_GRPC_WASM`, or where `scripts/build-guest.sh grpc`
 /// leaves it.
@@ -81,6 +83,60 @@ async fn register_store_reopen_and_close() {
     assert!(matches!(
         enclave.open(stored, vec![0x62; 32]),
         Err(VtxosError::WrongPasskey)
+    ));
+}
+
+/// A second share, kept somewhere else: its bytes alone open a session on another phone, and the
+/// first share goes on working.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "needs the echo guest: scripts/build-guest.sh grpc"]
+async fn an_added_share_opens_a_session_on_its_own() {
+    let h = harness().await;
+    let enclave = || {
+        Enclave::new(
+            h.url(),
+            Pins {
+                trust_root_pem: Some(pem(&h.trust_root())),
+                pcr0: hex::encode(h.pcr0()),
+                pcr16: hex::encode(h.pcr16()),
+                max_age_secs: 300,
+            },
+        )
+        .unwrap()
+    };
+    let prf = vec![0x61; 32];
+    let first = enclave();
+    let record = first.register(prf.clone()).await.expect("registered");
+    let session = first
+        .open(record.clone(), prf)
+        .expect("the passkey opens it");
+    let stored = session.add_share().await.expect("added");
+    assert_eq!(stored.len(), 96);
+
+    let info = describe_share(stored.clone()).unwrap();
+    assert_eq!(info.group_key, record.group_key);
+    assert_eq!(info.tenant_id, record.tenant_id);
+    assert_eq!(info.runtime_identifier, record.runtime_identifier);
+    assert_ne!(info.identifier, record.identifier);
+
+    let echo = "/enclave.cosign.v1.SigningSession/Sign".to_string();
+    let message = vec![0x22, 2, b'h', b'i'];
+    let new_phone = enclave().open_share(stored.clone()).expect("the bytes");
+    for session in [&new_phone, &session] {
+        let reply = session.call(echo.clone(), message.clone()).await.unwrap();
+        assert!(reply.ends_with(b"hi"), "{reply:?}");
+    }
+    // Back on an ordinary share of its own, from the stored one.
+    let own = new_phone.add_share().await.expect("added from the added");
+    assert_ne!(own, stored);
+
+    // A damaged copy is not told apart here: the enclave refuses it.
+    let mut damaged = stored;
+    damaged[95] ^= 1;
+    let damaged = enclave().open_share(damaged).unwrap();
+    assert!(matches!(
+        damaged.call(echo, message).await,
+        Err(VtxosError::Auth { status: 401, .. })
     ));
 }
 

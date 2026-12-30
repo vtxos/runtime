@@ -349,7 +349,8 @@ A native client verifies the chain against the Nitro root, the document's freshn
 
 ```text
 POST /auth/request/options   {group_key, method, path, query}   → a challenge ticket (nothing kept), attested
-POST /auth/request/verify    {challenge_id, group_key, method, path, query, signature, ecdh} → single-use token (60 s)
+POST /auth/request/verify    {challenge_id, group_key, wallet, method, path, query, signature, ecdh} → single-use token (60 s)
+POST /auth/shares/add        {challenge_id, group_key, wallet, share, offset, signature} → {runtime_share}: another 2-of-2 of the same key
 <the request>                Authorization: Bearer <token>
 GET  /enclave/health                                            → 200 "ok": liveness for a probe, no token, no document
 ```
@@ -474,7 +475,7 @@ Reproducibility, and which inputs remain pinned AWS prebuilt artifacts, are cove
 | Upgrades | Nothing is migrated: a tenant's data opens with the key its owner's share and the cosigner's derive at sign-in, on any release the app approves. Until the owner's next sign-in, a new release runs none of that tenant's background work |
 | Delivery | Tasks, notifications and logs each have their own retry and durability contract; none gives exactly-once side effects |
 | Authorization scope | A signature approves one interaction on one route, not every payload byte or stream message. Per-message approval is not built: a guest could check the owner's signature itself, with challenges of its own |
-| Recovery | By registering again: the same passkey on a new phone makes the same key, tenant and data key. Without the passkey the tenant is lost, and a revoked tenant stays revoked |
+| Recovery | By registering again: the same passkey on a new phone makes the same key, tenant and data key. Or with another share added beforehand (`shares/add`), which the app keeps. With neither the tenant is lost, and a revoked tenant stays revoked |
 | Capacity | Each tenant gets a fixed 64 MiB region at registration, the smallest ZFS allows: about 16,000 tenants per TiB, committed whether or not the tenant stays active. Once the disk is full, registration is refused; more room means a bigger disk |
 | Single active writer | One enclave imports the pool; no failover |
 | Parent disk on Nitro | A deployment's parent serves the pool's EBS volume with stock nbdkit; not yet proven on hardware. The emulator serves a disk image with `tests/qemu/nbd-stub.py` |

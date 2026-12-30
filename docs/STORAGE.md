@@ -22,8 +22,9 @@ The disk is divided into fixed, 4 KiB-aligned regions (`region_bounds` in [`zfs.
 
 **Keyed by the tenant.** A pool's dm-crypt key is `HKDF(k, fs_uuid, "aegira/pool/dmcrypt/v1" ‖ pool_id)` and its anchor-signing key `HKDF(k, fs_uuid, "aegira/pool/anchor-sign/v1" ‖ pool_id)`. `k` is the **tenant key**. The owner's share of the wallet key and the cosigner's derive it together at sign-in, by threshold ECDH, and neither holds it alone ([client integration](CLIENT_INTEGRATION.md#the-tenant-key)). The app sends its half only to a release whose PCR0 and PCR16 it approves. So a pool is **attached** the first time its owner signs in to a release, and not before. Anchor 0 is written once and locked, so it pins `k` for good: a wrong key fails "signed by an unexpected key" before anything is mapped. Every release opens the pool with the right key, so nothing is migrated when the runtime or the guest changes.
 
-**The registry** is in the roots bucket, each record written once under Object Lock and read back as its retained version: `tenants/<tid>` and `regions/<r>`.
+**The registry** is in the roots bucket, each record written once under Object Lock and read back as its retained version: `tenants/<tid>`, `shares/<tid>/<id>` and `regions/<r>`.
 - `tenants/<tid>` holds the wallet key's public parts, the cosigner's share sealed under the operator master, the pool id and the region.
+- `shares/<tid>/<id>` is another 2-of-2 of the same wallet key, one record for each share added since registration, named by that share's identifier: its public parts, and the cosigner's matching share sealed the same way.
 - `regions/<r>` says which tenant and pool hold the region.
 
 A region's claim is checked before the region is mapped, so no tenant's pool is ever opened on another's region. None of it is signed. A tenant record is checked on read instead: its tenant id must be the hash of its group key, and the group key must be what its two verifying shares combine to. The sealed share is authenticated under the operator master. None of it opens anything alone, because the pool's key also needs the owner's share.
@@ -120,7 +121,7 @@ After a crash, the next attach goes on from whatever reached the disk. Writes no
 |---|---|
 | `/pools/<pool_id>/data` | A tenant's pool, mounted here once attached. A tenant id is the first 16 bytes of `SHA-256("aegira/tenant/v1" ‖ X)`, `X` being its wallet key; a guest without a gate (development only) gets the all-zero id, and a pool keyed by the release. The pool id is random, in the registry. |
 | `/pools/<pool_id>/runtime/devices` | The tenant's device records: JSON, each written to a temporary file and renamed over the record. Loaded when the pool is attached. |
-| `tenants/<tid>`, `regions/<r>`, `revoked/<tid>` | The registry, in the roots bucket: written once, read as the retained version. |
+| `tenants/<tid>`, `shares/<tid>/<id>`, `regions/<r>`, `revoked/<tid>` | The registry, in the roots bucket: written once, read as the retained version. |
 | `versions/<vid>/sealed-key`, `versions/<vid>/tenant-keys/<tid>` | One release's own: its KMS pointer, and the tenant keys it keeps for background work. `vid` is `sha256(pcr0 ‖ pcr16)`. |
 
 No guest can reach `runtime` or another tenant (a different pool, a different encrypted device). A guest's only preopen is its own pool's `data` dataset, and `wasmtime-wasi` resolves paths through `cap-std`, which refuses `..` past the preopen, absolute paths and symlinks out of it.

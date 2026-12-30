@@ -7,6 +7,10 @@
 //! ([`tenant_key`]), so the share has to be readable first. Every release reads the same master,
 //! so nothing moves between releases.
 //!
+//! A key may have more than one pair: the one registration made, and any added since
+//! ([`dkg::add_share`]). Each is named by its wallet's FROST identifier, and a call signs with the
+//! pair whose wallet share signed in for it.
+//!
 //! The ABI is defined in wit/signer/signer.wit. No function accepts a tenant id, none returns the
 //! runtime's share, and every one is interactive only: the context is set on an authenticated
 //! request and on nothing else.
@@ -39,7 +43,7 @@ use crate::keys::OperatorMaster;
 use crate::random::Rng;
 use crate::state::State;
 use crate::store::crypto::seal::{seal, unseal};
-use crate::store::registry::{Registry, SEALED_SHARE_LEN};
+use crate::store::registry::{PairId, Registry, SEALED_SHARE_LEN};
 use crate::tenant::TenantKey;
 
 /// The HKDF salt of the key each tenant's share is sealed under.
@@ -109,12 +113,12 @@ pub fn tenant_key(
     Ok((TenantKey::from_bytes(*k), mine))
 }
 
-/// Each tenant's wallet key with its share unsealed, kept in memory from the first time a
+/// Each tenant's wallet key with its share unsealed, one entry per pair, kept in memory from the first time a
 /// registration, a sign-in or the signer needs it in a boot. Never written anywhere.
 pub struct Keys {
     registry: Arc<Registry>,
     master: Arc<OperatorMaster>,
-    cache: Mutex<HashMap<[u8; 16], Arc<WalletKey>>>,
+    cache: Mutex<HashMap<PairId, Arc<WalletKey>>>,
 }
 
 impl Keys {
@@ -137,17 +141,18 @@ impl Keys {
         self.cache
             .lock()
             .expect("signer keys poisoned")
-            .insert(tenant, key.clone());
+            .insert((tenant, key.wallet().serialize()), key.clone());
         key
     }
 
-    /// `tenant`'s wallet key, from memory or from its record.
-    pub async fn get(&self, tenant: [u8; 16]) -> Result<Arc<WalletKey>> {
+    /// The pair of `tenant`'s wallet key whose wallet is `wallet`, from memory or from its
+    /// record.
+    pub async fn get(&self, tenant: [u8; 16], wallet: [u8; 32]) -> Result<Arc<WalletKey>> {
         if let Some(key) = self
             .cache
             .lock()
             .expect("signer keys poisoned")
-            .get(&tenant)
+            .get(&(tenant, wallet))
         {
             return Ok(key.clone());
         }
@@ -157,9 +162,19 @@ impl Keys {
             .await?
             .context("this tenant has no wallet key")?;
         let master = self.master.get().await?;
-        let share = unseal_share(master, &tenant, &record.key.share)?;
-        let key = WalletKey::from_record(&record.key, share).map_err(anyhow::Error::msg)?;
-        Ok(self.insert(tenant, key))
+        let key = if record.key.wallet.identifier == wallet {
+            let share = unseal_share(master, &tenant, &record.key.share)?;
+            WalletKey::from_record(&record.key, share)
+        } else {
+            let added = self
+                .registry
+                .share(tenant, wallet)
+                .await?
+                .context("this tenant has no such share")?;
+            let share = unseal_share(master, &tenant, &added.share)?;
+            WalletKey::from_share_record(&added, share)
+        };
+        Ok(self.insert(tenant, key.map_err(anyhow::Error::msg)?))
     }
 }
 
@@ -174,20 +189,25 @@ impl std::fmt::Debug for Keys {
     }
 }
 
-/// What a guest's `enclave:signer` calls reach: the tenant of one interactive call, and the keys
-/// its wallet key is read from.
+/// What a guest's `enclave:signer` calls reach: the tenant of one interactive call, the wallet
+/// share that signed in for it, and the keys its wallet key is read from.
 #[derive(Clone)]
 pub struct SignerContext {
     pub keys: Arc<Keys>,
     pub tenant: [u8; 16],
+    /// The wallet's FROST identifier.
+    pub wallet: [u8; 32],
 }
 
 impl SignerContext {
     async fn key(&self) -> Result<Arc<WalletKey>> {
-        self.keys.get(self.tenant).await
+        self.keys.get(self.tenant, self.wallet).await
     }
 
     /// `f_c(id_w)` for the key's wallet, if that is the wallet `identifier` names.
+    ///
+    /// Zero for an added pair: the runtime dealt that wallet nothing, so its own part is all of
+    /// its share, and a guest needs no second case for it.
     async fn dealt_share(&self, identifier: &[u8]) -> Result<Zeroizing<[u8; 32]>> {
         let key = self.key().await?;
         let asked = Identifier::try_from(identifier).map_err(|e| anyhow!("bad identifier: {e}"))?;
@@ -195,8 +215,11 @@ impl SignerContext {
             &asked == key.wallet(),
             "that identifier is not this wallet's: the share it rebuilt would not sign"
         );
+        let Some(handle) = key.handle() else {
+            return Ok(Zeroizing::new([0; 32]));
+        };
         let master = self.keys.master().get().await?;
-        dkg::dealt_share(master, key.handle(), key.wallet()).map_err(anyhow::Error::msg)
+        dkg::dealt_share(master, handle, key.wallet()).map_err(anyhow::Error::msg)
     }
 }
 
@@ -381,7 +404,7 @@ mod tests {
         let tenant = tenant_of(&registered.key.group_key());
         let sealed = seal_share(&MASTER, &tenant, registered.key.secret_share()).unwrap();
         fs.registry()
-            .register(tenant, registered.key.record(sealed))
+            .register(tenant, registered.key.record(sealed).unwrap())
             .await
             .unwrap();
 
@@ -389,10 +412,62 @@ mod tests {
             fs.registry().clone(),
             Arc::new(OperatorMaster::fixed(MASTER)),
         );
-        let back = keys.get(tenant).await.unwrap();
+        let wallet = registered.key.wallet().serialize();
+        let back = keys.get(tenant, wallet).await.unwrap();
         assert_eq!(back.group_key(), registered.key.group_key());
         assert_eq!(back.secret_share(), registered.key.secret_share());
-        assert!(keys.get([3; 16]).await.is_err(), "a tenant with no record");
+        assert!(
+            keys.get([3; 16], wallet).await.is_err(),
+            "a tenant with no record"
+        );
+        assert!(
+            keys.get(tenant, [3; 32]).await.is_err(),
+            "a share with no record"
+        );
+    }
+
+    /// An added pair is read back from its own record, beside the first, and its wallet was dealt
+    /// nothing.
+    #[tokio::test]
+    async fn an_added_pair_is_read_back_from_its_record() {
+        let fs = crate::store::zfs::Zfs::scratch().await;
+        let (_, registered, first) = enrol(&MASTER, &HANDLE);
+        let one = registered.key;
+        let tenant = tenant_of(&one.group_key());
+        let sealed = seal_share(&MASTER, &tenant, one.secret_share()).unwrap();
+        fs.registry()
+            .register(tenant, one.record(sealed).unwrap())
+            .await
+            .unwrap();
+        let (second, offset) = testing::second_share(&first, one.signer());
+        let two = dkg::add_share(&one, &second.verifying_share, &offset).unwrap();
+        let sealed = seal_share(&MASTER, &tenant, two.secret_share()).unwrap();
+        fs.registry()
+            .add_share(tenant, two.share_record(sealed))
+            .await
+            .unwrap();
+
+        let ctx = |wallet: &Identifier| SignerContext {
+            keys: Arc::new(Keys::new(
+                fs.registry().clone(),
+                Arc::new(OperatorMaster::fixed(MASTER)),
+            )),
+            tenant,
+            wallet: wallet.serialize(),
+        };
+        let added = ctx(two.wallet());
+        assert_eq!(
+            added.key().await.unwrap().secret_share(),
+            two.secret_share()
+        );
+        let dealt = added.dealt_share(&two.wallet().serialize()).await.unwrap();
+        assert_eq!(*dealt, [0; 32]);
+        assert!(added.dealt_share(&one.wallet().serialize()).await.is_err());
+        let original = ctx(one.wallet());
+        assert_eq!(
+            original.key().await.unwrap().secret_share(),
+            one.secret_share()
+        );
     }
 
     /// The dealt share goes to the key's own wallet and to nobody else, and it is the one the DKG
@@ -408,12 +483,13 @@ mod tests {
                 Arc::new(OperatorMaster::fixed(MASTER)),
             )),
             tenant,
+            wallet: wallet.id().serialize(),
         };
         assert!(ctx.dealt_share(&wallet.id().serialize()).await.is_err());
 
         let sealed = seal_share(&MASTER, &tenant, registered.key.secret_share()).unwrap();
         fs.registry()
-            .register(tenant, registered.key.record(sealed))
+            .register(tenant, registered.key.record(sealed).unwrap())
             .await
             .unwrap();
         let share = ctx.dealt_share(&wallet.id().serialize()).await.unwrap();

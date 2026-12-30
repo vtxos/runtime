@@ -34,7 +34,15 @@
 //! derives `k` and opens the pool if it is not open already. A client cannot
 //! know whether it is, and is not told, so every sign-in carries the partial.
 //!
-//! So both operations have the same shape: an options call whose answer is
+//! ## Another share: a challenge, then the share
+//!
+//! `shares/add` gives a wallet key another 2-of-2 ([`crate::signer::dkg::add_share`]): a second
+//! wallet share, for a recovery card say, and the runtime's share that goes with it. Its challenge
+//! is a `request/options` for a `POST` to it, and a share the key already has signs the new one's
+//! public point. Every share a key has is as good as any other here: each signs in, and each
+//! may add another.
+//!
+//! So registration and sign-in have the same shape: an options call whose answer is
 //! attested ([`ATTESTED_CALLS`]), then a verify call that does the work, on the
 //! certificate that answer named.
 //!
@@ -56,19 +64,21 @@ use serde::Serialize;
 use sha2::{Digest, Sha256};
 use threshold::dkg::{Round1Package, Round2Package};
 use threshold::point;
+use threshold::scalar::scalar_from_bytes_allow_zero;
+use zeroize::Zeroizing;
 
 use enclave_auth::wire::{
-    RegisterOptionsRequest, RegisterOptionsResponse, RegisterVerifyRequest, RegisterVerifyResponse,
-    RequestOptionsRequest, RequestOptionsResponse, RequestVerifyRequest, RuntimeDeal,
-    TokenResponse, WirePartial,
+    AddShareRequest, AddShareResponse, RegisterOptionsRequest, RegisterOptionsResponse,
+    RegisterVerifyRequest, RegisterVerifyResponse, RequestOptionsRequest, RequestOptionsResponse,
+    RequestVerifyRequest, RuntimeDeal, TokenResponse, WirePartial, ADD_SHARE_PATH,
 };
 
 use super::approval;
 use super::challenge::{ChallengeError, ChallengeStore, TICKET_LEN};
-use super::gate::{Denied, Gate};
+use super::gate::{Denied, Gate, Verified};
 use super::token::InteractionScope;
 use crate::signer::{seal_share, Keys};
-use crate::store::registry::Place;
+use crate::store::registry::{Member, Place, TenantRecord};
 use crate::store::zfs::{Arrival, AttachError, Zfs};
 use crate::tenant::{tenant_of, TenantKey};
 
@@ -178,6 +188,7 @@ impl AuthEndpoints {
         Some(match &path[AUTH_PREFIX.len()..] {
             "register/options" => self.register_options(body).await,
             "register/verify" => self.register_verify(body, certificate).await,
+            "shares/add" => self.add_share(body, certificate).await,
             "request/options" => self.request_options(body).await,
             "request/verify" => self.request_verify(body, certificate).await,
             other => refuse(
@@ -349,7 +360,10 @@ impl AuthEndpoints {
                         return refuse(hyper::StatusCode::INTERNAL_SERVER_ERROR, "unavailable");
                     }
                 };
-                match registry.register(tenant, key.record(sealed)).await {
+                let record = key
+                    .record(sealed)
+                    .expect("a registration's pair has its handle");
+                match registry.register(tenant, record).await {
                     Ok(record) => record,
                     // The same wallet registering at once elsewhere may have written it first.
                     Err(e) => match registry.tenant(tenant).await {
@@ -363,7 +377,7 @@ impl AuthEndpoints {
             }
         };
         // The sealed share's nonce is random, so the record's own is kept; the rest is the key.
-        if key.record(record.key.share) != record.key {
+        if key.record(record.key.share).as_ref() != Some(&record.key) {
             tracing::warn!(
                 tenant = %hex::encode(tenant),
                 "a registration made a different key for a tenant on record"
@@ -435,6 +449,12 @@ impl AuthEndpoints {
         let Some(group_key) = hex_array::<33>(&request.group_key).filter(|k| k[0] == 0x02) else {
             return refuse(hyper::StatusCode::BAD_REQUEST, "malformed group key");
         };
+        let Some(wallet) = hex_array::<32>(&request.wallet) else {
+            return refuse(
+                hyper::StatusCode::BAD_REQUEST,
+                "malformed wallet identifier",
+            );
+        };
         let Some(signature) = hex_array::<64>(&request.signature) else {
             return refuse(hyper::StatusCode::BAD_REQUEST, "malformed signature");
         };
@@ -454,49 +474,34 @@ impl AuthEndpoints {
         }
 
         // Who is asking: a tenant on record, not revoked, whose wallet signed exactly this.
-        let record = match self.zfs.registry().tenant(tenant).await {
-            Ok(Some(record)) => record,
-            Ok(None) => return self.denied(Denied::UnknownTenant),
-            Err(e) => {
-                tracing::error!(error = format!("{e:#}"), "reading a tenant record");
-                return refuse(hyper::StatusCode::INTERNAL_SERVER_ERROR, "unavailable");
-            }
+        let (record, member) = match self.holder(tenant, wallet).await {
+            Ok(found) => found,
+            Err(refusal) => return *refusal,
         };
-        match self.zfs.registry().revoked(tenant).await {
-            Ok(false) => {}
-            Ok(true) => return self.denied(Denied::UnknownTenant),
-            Err(e) => {
-                tracing::error!(error = format!("{e:#}"), "reading a revocation");
-                return refuse(hyper::StatusCode::INTERNAL_SERVER_ERROR, "unavailable");
-            }
-        }
         let group_key = record.key.group_key;
         let message = approval::request(&approval::Request {
             challenge_id: &ticket,
             group_key: &group_key,
-            wallet: &record.key.wallet.identifier,
+            wallet: &member.identifier,
             certificate,
             method: &scope.method,
             path: &scope.path,
             query: scope.query.as_deref(),
         });
-        if !threshold::auth::verify_schnorr_signature(
-            &record.key.wallet.verifying_share,
-            &message,
-            &signature,
-        ) {
+        if !threshold::auth::verify_schnorr_signature(&member.verifying_share, &message, &signature)
+        {
             return self.denied(Denied::Signature);
         }
 
         // The pool: opened with `k`, which the wallet's partial and the runtime's share make. The
         // proof first, so a bad partial costs no unsealing.
-        let (Ok(x), Ok(wallet)) = (
+        let (Ok(x), Ok(verifying_share)) = (
             point::deserialize_compressed(&group_key),
-            point::deserialize_compressed(&record.key.wallet.verifying_share),
+            point::deserialize_compressed(&member.verifying_share),
         ) else {
             return refuse(hyper::StatusCode::INTERNAL_SERVER_ERROR, "unavailable");
         };
-        if partial.verify(&x, &wallet, &message).is_err() {
+        if partial.verify(&x, &verifying_share, &message).is_err() {
             return self.denied(Denied::Proof);
         }
         // Verified, so spent: a second copy of this answer finds it used.
@@ -508,7 +513,7 @@ impl AuthEndpoints {
             }
             Err(e) => return self.denied(Denied::Challenge(e)),
         }
-        let key = match self.keys.get(tenant).await {
+        let key = match self.keys.get(tenant, wallet).await {
             Ok(key) => key,
             Err(e) => {
                 tracing::error!(error = format!("{e:#}"), "reading a wallet key");
@@ -531,7 +536,11 @@ impl AuthEndpoints {
         }
         let token = b64(&token);
         let (method, path) = (scope.method.clone(), scope.path.clone());
-        let ttl = match self.gate.grant(token.as_bytes(), tenant, scope) {
+        let who = Verified {
+            tenant_id: tenant,
+            wallet,
+        };
+        let ttl = match self.gate.grant(token.as_bytes(), who, scope) {
             Ok(ttl) => ttl,
             Err(denied) => {
                 tracing::warn!(reason = %denied, "could not record an approval");
@@ -558,6 +567,144 @@ impl AuthEndpoints {
             ),
             attest: false,
         }
+    }
+
+    /// Another share of a wallet key, approved by one it has: work out the runtime's half and
+    /// keep it. Nothing else of the tenant's is read or changed, and its pool need not be open.
+    async fn add_share(&self, body: &[u8], certificate: &[u8; 32]) -> AuthResponse {
+        let Ok(request) = serde_json::from_slice::<AddShareRequest>(body) else {
+            return refuse(hyper::StatusCode::BAD_REQUEST, "malformed request");
+        };
+        let Some(ticket) = decode_ticket(&request.challenge_id) else {
+            return refuse(hyper::StatusCode::BAD_REQUEST, "malformed challenge id");
+        };
+        let Some(group_key) = hex_array::<33>(&request.group_key).filter(|k| k[0] == 0x02) else {
+            return refuse(hyper::StatusCode::BAD_REQUEST, "malformed group key");
+        };
+        let Some(wallet) = hex_array::<32>(&request.wallet) else {
+            return refuse(
+                hyper::StatusCode::BAD_REQUEST,
+                "malformed wallet identifier",
+            );
+        };
+        let Some((share, new)) = hex_array::<33>(&request.share)
+            .and_then(|b| point::deserialize_compressed(&b).ok().map(|p| (b, p)))
+        else {
+            return refuse(hyper::StatusCode::BAD_REQUEST, "malformed share");
+        };
+        let Some((offset, d)) = hex_array::<32>(&request.offset)
+            .map(Zeroizing::new)
+            .and_then(|b| scalar_from_bytes_allow_zero(&b).ok().map(|d| (b, d)))
+        else {
+            return refuse(hyper::StatusCode::BAD_REQUEST, "malformed offset");
+        };
+        let Some(signature) = hex_array::<64>(&request.signature) else {
+            return refuse(hyper::StatusCode::BAD_REQUEST, "malformed signature");
+        };
+
+        let tenant = tenant_of(&group_key);
+        let scope = InteractionScope::new("POST", ADD_SHARE_PATH, None);
+        if let Err(e) = self
+            .challenges
+            .check(&ticket, &challenge_binding(&tenant, &scope))
+        {
+            return self.denied(Denied::Challenge(e));
+        }
+        let (_, member) = match self.holder(tenant, wallet).await {
+            Ok(found) => found,
+            Err(refusal) => return *refusal,
+        };
+        let message =
+            approval::add_share(&ticket, &group_key, &wallet, certificate, &share, &offset);
+        if !threshold::auth::verify_schnorr_signature(&member.verifying_share, &message, &signature)
+        {
+            return self.denied(Denied::Signature);
+        }
+        // Verified, so spent, however it fares from here.
+        match self.challenges.spend(&ticket) {
+            Ok(()) => {}
+            Err(ChallengeError::Full) => {
+                return refuse(hyper::StatusCode::SERVICE_UNAVAILABLE, "try again")
+            }
+            Err(e) => return self.denied(Denied::Challenge(e)),
+        }
+
+        let master = match self.master().await {
+            Ok(master) => master,
+            Err((status, message)) => return refuse(status, message),
+        };
+        let key = match self.keys.get(tenant, wallet).await {
+            Ok(key) => key,
+            Err(e) => {
+                tracing::error!(error = format!("{e:#}"), "reading a wallet key");
+                return refuse(hyper::StatusCode::INTERNAL_SERVER_ERROR, "unavailable");
+            }
+        };
+        let added = match crate::signer::dkg::add_share(&key, &new, &d) {
+            Ok(added) => added,
+            Err(e) => {
+                tracing::info!(reason = %e, "refused a share");
+                return refuse(hyper::StatusCode::BAD_REQUEST, "the share did not verify");
+            }
+        };
+        let record = match seal_share(master, &tenant, added.secret_share()) {
+            Ok(sealed) => added.share_record(sealed),
+            Err(e) => {
+                tracing::error!(error = format!("{e:#}"), "sealing a share");
+                return refuse(hyper::StatusCode::INTERNAL_SERVER_ERROR, "unavailable");
+            }
+        };
+        let runtime_share = hex::encode(record.signer.verifying_share);
+        if let Err(e) = self.zfs.registry().add_share(tenant, record).await {
+            tracing::error!(error = format!("{e:#}"), "keeping a share");
+            return refuse(hyper::StatusCode::INTERNAL_SERVER_ERROR, "unavailable");
+        }
+
+        tracing::info!(tenant = %hex::encode(tenant), "added a share to a wallet key");
+        AuthResponse {
+            response: json(hyper::StatusCode::OK, &AddShareResponse { runtime_share }),
+            attest: false,
+        }
+    }
+
+    /// Whose signature to check: the tenant's record, and the holder of the share of its key that
+    /// `wallet` names, the one it registered or one added since. A refusal for a tenant that is
+    /// not one or is revoked, and for a share it does not have.
+    async fn holder(
+        &self,
+        tenant: [u8; 16],
+        wallet: [u8; 32],
+    ) -> Result<(TenantRecord, Member), Box<AuthResponse>> {
+        let registry = self.zfs.registry();
+        let unavailable = |e: anyhow::Error, what: &str| {
+            tracing::error!(error = format!("{e:#}"), "reading {what}");
+            Box::new(refuse(
+                hyper::StatusCode::INTERNAL_SERVER_ERROR,
+                "unavailable",
+            ))
+        };
+        let record = registry
+            .tenant(tenant)
+            .await
+            .map_err(|e| unavailable(e, "a tenant record"))?
+            .ok_or_else(|| Box::new(self.denied(Denied::UnknownTenant)))?;
+        if registry
+            .revoked(tenant)
+            .await
+            .map_err(|e| unavailable(e, "a revocation"))?
+        {
+            return Err(Box::new(self.denied(Denied::UnknownTenant)));
+        }
+        if record.key.wallet.identifier == wallet {
+            let member = record.key.wallet;
+            return Ok((record, member));
+        }
+        let added = registry
+            .share(tenant, wallet)
+            .await
+            .map_err(|e| unavailable(e, "a share record"))?
+            .ok_or_else(|| Box::new(self.denied(Denied::UnknownShare)))?;
+        Ok((record, added.wallet))
     }
 
     /// Logged in full, answered in one sentence: which check failed is the runtime's business,

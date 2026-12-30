@@ -1,9 +1,11 @@
 # @vtxos/react-native-wallet
 
-The phone's side of a vtxos enclave, for React Native on Android and iOS. It is two things:
+The phone's side of a vtxos enclave, for React Native on Android and iOS. It is three things:
 
 - **The key.** A 2-of-2 between the phone and the enclave. The phone's half is made from a
   passkey, never stored, and signs its half of a round inside the library.
+- **Another share.** A second 2-of-2 of the same key, whose phone half the app keeps where it
+  likes, for example encrypted on a card, and opens on a new phone.
 - **Calls.** An attested connection to the enclave runtime, a sign-in for each call, and the call
   itself, to any method the enclave serves, as bytes.
 
@@ -17,7 +19,7 @@ Module. The app needs no Rust toolchain: the package ships the built libraries.
 ## Usage
 
 ```ts
-import { Enclave, prfSalt, encodeRecord, decodeRecord } from '@vtxos/react-native-wallet';
+import { Enclave, prfSalt, encodeRecord, decodeRecord, describeShare } from '@vtxos/react-native-wallet';
 
 const enclave = new Enclave(enclaveUrl, {
   pcr0, // the runtime image, hex
@@ -45,6 +47,13 @@ stream.finish(); // nothing more from this side
 // goes back to it. The share never leaves the library.
 const rounds = session.signRound(messages, commitments);
 
+// Another share of the same key, to keep somewhere else, such as a recovery card.
+const share = await session.addShare(); // 96 bytes that hold the share: encrypt before storing
+
+// Later, on any phone, with those bytes and nothing else:
+const recovered = enclave.openShare(share);
+describeShare(share); // { groupKey, tenantId, identifier, runtimeIdentifier }
+
 session.close(); // drops the share
 ```
 
@@ -55,6 +64,10 @@ session.close(); // drops the share
   policy's `message`.
 - One call at a time: a second waits for the first to end, and a stream holds its turn until it
   ends or is cancelled (`stream.cancel()`). The enclave serves a key one call at a time anyway.
+- `addShare` leaves the session's own share working, and the new one opens the same key and the same
+  data. The library does not store or encrypt it: that, and where it is kept, is the app's. The
+  bytes carry no checksum, so use a cipher that detects a changed byte. An added share cannot be
+  removed again.
 - A message is at most 4 MiB.
 - `signRound` returns one `{ hiding, binding, share }` per message. It is half a signature and no
   more: the enclave makes the other half, and only as its policy allows. It signs what it is
