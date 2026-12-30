@@ -476,6 +476,7 @@ echo "restart $second_version"
     || fail "the release id changed across a restart"
 
 # The added share's record outlived the boot that wrote it, and so did the first.
+wait_for_https || fail "the enclave never answered HTTPS after a restart"
 card_sees="$(signed_card get --path /files/who.txt)" \
     || fail "the added share could not sign in after a restart"
 a_sees="$(signed get --path /files/who.txt)" || fail "alice could not sign in after a restart"
