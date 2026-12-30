@@ -36,9 +36,9 @@
 //!
 //! ## Another share: a challenge, then the share
 //!
-//! `shares/add` gives a wallet key another 2-of-2 ([`crate::signer::shares`]): a second wallet
-//! share, for a recovery card say, and the runtime's share that goes with it. Its challenge is a
-//! `request/options` for a `POST` to it, and a share the key already has signs the new one's
+//! `shares/add` gives a wallet key another 2-of-2 ([`crate::signer::dkg::add_share`]): a second
+//! wallet share, for a recovery card say, and the runtime's share that goes with it. Its challenge
+//! is a `request/options` for a `POST` to it, and a share the key already has signs the new one's
 //! public point. Every share a key has is as good as any other here: each signs in, and each
 //! may add another.
 //!
@@ -640,7 +640,7 @@ impl AuthEndpoints {
                 return refuse(hyper::StatusCode::INTERNAL_SERVER_ERROR, "unavailable");
             }
         };
-        let added = match crate::signer::shares::add(&key, &new, &d) {
+        let added = match crate::signer::dkg::add_share(&key, &new, &d) {
             Ok(added) => added,
             Err(e) => {
                 tracing::info!(reason = %e, "refused a share");

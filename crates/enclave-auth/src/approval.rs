@@ -79,7 +79,7 @@ pub fn register(
 }
 
 /// The message that adds another share to a wallet key: `share` is the new share's public point
-/// `Y_n`, `offset` is `d` ([`crate::client::second_share`]), and `wallet` is the share that
+/// `Y_n`, `offset` is `d` ([`threshold::reshare::offer`]), and `wallet` is the share that
 /// approves it. Both values are signed, so neither can be changed on the way.
 pub fn add_share(
     challenge_id: &[u8],

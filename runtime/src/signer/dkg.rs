@@ -28,6 +28,9 @@
 //!
 //! The derivation is part of every wallet's identity: changing it would give every wallet a new
 //! key. [`HANDLE_TAG`] and [`SALT`] are frozen; a test pins the handle.
+//!
+//! A key that is made can be given another pair ([`add_share`]). That is not a DKG: the wallet
+//! picks its new share, and the signer works out the one of its own that goes with it.
 
 use std::collections::BTreeMap;
 
@@ -35,7 +38,7 @@ use crate::random::Rng;
 use hkdf::Hkdf;
 use k256::elliptic_curve::bigint::U512;
 use k256::elliptic_curve::ops::Reduce;
-use k256::Scalar;
+use k256::{ProjectivePoint, Scalar};
 use sha2::{Digest, Sha256};
 use zeroize::{Zeroize, Zeroizing};
 
@@ -44,6 +47,7 @@ use threshold::dkg::{
 };
 use threshold::identifier::Identifier;
 use threshold::polynomial;
+use threshold::reshare;
 use threshold::scalar::scalar_to_bytes;
 
 use super::key::WalletKey;
@@ -135,8 +139,25 @@ pub fn register(
     Ok(Registered {
         package: dealer.package.clone(),
         dealt,
-        key: WalletKey::new(key_package, public_key_package, *handle),
+        key: WalletKey::new(key_package, public_key_package, Some(*handle)),
     })
+}
+
+/// The signer's half of another pair, from the pair `key`: `share` is `Y_n`, the new wallet
+/// share's public point, and `offset` is `d`, which is secret and never logged. The maths is
+/// [`threshold::reshare`]'s.
+///
+/// Refused unless the two shares add up to the wallet key. `X` stays, and with it everything that
+/// hangs off it: the tenant, its pool and `k`.
+pub fn add_share(
+    key: &WalletKey,
+    share: &ProjectivePoint,
+    offset: &Scalar,
+) -> Result<WalletKey, String> {
+    let (key_package, public_key_package) =
+        reshare::accept(key.key_package(), key.wallet(), share, offset)
+            .map_err(|e| format!("reshare: {e}"))?;
+    Ok(WalletKey::new(key_package, public_key_package, None))
 }
 
 /// `f_c(id_w)`, the share the signer dealt the wallet that is `wallet`, recomputed.
@@ -228,13 +249,19 @@ impl Drop for Dealer {
 
 #[cfg(test)]
 mod tests {
-    use super::super::testing::{enrol, Wallet};
+    use super::super::signing::Signing;
+    use super::super::testing::{answer, enrol, second_share, Wallet};
     use super::*;
+    use k256::schnorr::signature::hazmat::PrehashVerifier;
+    use threshold::ecdh::Session;
+    use threshold::keys::KeyPackage;
+    use threshold::point;
     use threshold::scalar::scalar_from_bytes;
 
     const MASTER: [u8; 32] = [7; 32];
     const HANDLE: [u8; 16] = [9; 16];
     const PINNED_HANDLE: &str = "a0a88985c95e54b59f07b18af27aa109";
+    const MESSAGE: [u8; 32] = [5; 32];
 
     /// What `register/options` answers with is what `register/verify` finishes: the polynomial
     /// is derived again, not kept.
@@ -355,5 +382,77 @@ mod tests {
         let mut w = Wallet::random();
         w.package.proof_of_knowledge.z += Scalar::ONE;
         assert!(deal(&MASTER, &HANDLE, &w.package).is_err());
+    }
+
+    fn signature(key: &WalletKey, wallet: &KeyPackage) -> Result<[u8; 64], String> {
+        let messages = vec![MESSAGE.to_vec()];
+        let (signing, commitments) = Signing::begin(key, &messages);
+        let rounds = answer(wallet, key.signer(), &messages, &commitments);
+        signing.finish(&rounds).map(|s| s[0])
+    }
+
+    fn signs(key: &WalletKey, wallet: &KeyPackage) -> bool {
+        let Ok(bytes) = signature(key, wallet) else {
+            return false;
+        };
+        let x_only = point::serialize_x_only(&key.public_key_package().verifying_key.point);
+        k256::schnorr::VerifyingKey::from_bytes(&x_only)
+            .unwrap()
+            .verify_prehash(
+                &MESSAGE,
+                &k256::schnorr::Signature::try_from(&bytes[..]).unwrap(),
+            )
+            .is_ok()
+    }
+
+    /// `k`, by the runtime's own [`super::super::tenant_key`].
+    fn pool_key(key: &WalletKey, wallet: &KeyPackage) -> [u8; 32] {
+        let (_, partial) = Session::start(
+            &wallet.verifying_key.point,
+            &wallet.identifier,
+            &wallet.secret_share,
+            b"t",
+            &mut Rng,
+        )
+        .unwrap();
+        let (k, _) = super::super::tenant_key(key, &partial, b"t").unwrap();
+        *k.expose_secret()
+    }
+
+    /// Both pairs sign for one key and open one pool, and so does a third made from the second.
+    #[test]
+    fn every_pair_is_a_pair_of_the_same_key() {
+        let (_, registered, first) = enrol(&MASTER, &HANDLE);
+        let one = registered.key;
+        let (second, d) = second_share(&first, one.signer());
+        let two = add_share(&one, &second.verifying_share, &d).unwrap();
+        let (third, d) = second_share(&second, two.signer());
+        let three = add_share(&two, &third.verifying_share, &d).unwrap();
+
+        for (key, wallet) in [(&one, &first), (&two, &second), (&three, &third)] {
+            assert_eq!(key.group_key(), one.group_key());
+            assert_eq!(key.signer(), one.signer());
+            assert_eq!(key.wallet(), &wallet.identifier);
+            assert!(signs(key, wallet));
+            assert_eq!(pool_key(key, wallet), pool_key(&one, &first));
+        }
+        assert_ne!(one.secret_share(), two.secret_share());
+    }
+
+    /// One pair's wallet share is no use with the other pair's runtime share, even when it
+    /// claims the other's identifier.
+    #[test]
+    fn shares_of_two_pairs_do_not_combine() {
+        let (_, registered, first) = enrol(&MASTER, &HANDLE);
+        let one = registered.key;
+        let (second, d) = second_share(&first, one.signer());
+        let two = add_share(&one, &second.verifying_share, &d).unwrap();
+        assert!(!signs(&two, &first));
+        assert!(!signs(&one, &second));
+
+        let mut posing = first.clone();
+        posing.identifier = second.identifier.clone();
+        posing.verifying_share = second.verifying_share;
+        assert!(!signs(&two, &posing));
     }
 }

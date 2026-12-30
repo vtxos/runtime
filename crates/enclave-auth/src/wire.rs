@@ -158,7 +158,7 @@ pub struct AddShareRequest {
     pub wallet: String,
     /// `Y_n`, compressed, hex: the new share's public point.
     pub share: String,
-    /// `d`, hex, 32 bytes ([`crate::client::second_share`]). Secret: with the approving share it
+    /// `d`, hex, 32 bytes ([`threshold::reshare::offer`]). Secret: with the approving share it
     /// gives the new one.
     pub offset: String,
     /// Hex, 64 bytes: BIP-340 by the approving share over [`crate::approval::add_share`].

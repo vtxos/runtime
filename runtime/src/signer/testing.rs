@@ -63,10 +63,10 @@ pub fn enrol(master: &[u8; 32], handle: &[u8; 16]) -> (Wallet, Registered, KeyPa
     (wallet, registered, key)
 }
 
-/// The wallet's side of [`super::shares::add`]: a random second share, and the offset that makes it
-/// one of `wallet`'s key.
+/// The wallet's side of [`super::dkg::add_share`]: a random second share, and the offset that
+/// makes it one of `wallet`'s key.
 pub fn second_share(wallet: &KeyPackage, signer: &Identifier) -> (KeyPackage, Scalar) {
-    enclave_auth::client::second_share(wallet, signer, &mut Rng).expect("a second share")
+    threshold::reshare::offer(wallet, signer, &mut Rng).expect("a second share")
 }
 
 /// The wallet's half of a signing round, over the signer's commitments.

@@ -16,9 +16,9 @@ use threshold::dkg::{self, Round1Package, Round1SecretPackage, Round2Package};
 use threshold::ecdh::{Partial, Session};
 use threshold::identifier::Identifier;
 use threshold::keys::{KeyPackage, PublicKeyPackage, VerifyingKey};
-use threshold::lagrange::lagrange_coeff_at_zero;
 use threshold::point;
 use threshold::random::mod_n_random;
+use threshold::reshare;
 use threshold::scalar::scalar_to_bytes;
 use zeroize::{Zeroize, Zeroizing};
 
@@ -295,9 +295,7 @@ impl Client {
     }
 
     /// A client from a share alone, with the key it is a share of and the runtime's identifier:
-    /// what an added share needs to be used, its identifier being its public point's hash
-    /// ([`second_share`]). Everything else follows, the runtime's verifying share from
-    /// `X = λ_n·Y_n + λ_c·Y_c`.
+    /// what an added share needs to be used. Everything else follows ([`reshare::from_share`]).
     ///
     /// Any scalar gives a client. One that is not a share of `group` is refused by the runtime,
     /// at its first sign-in.
@@ -306,18 +304,8 @@ impl Client {
         runtime: Identifier,
         share: Scalar,
     ) -> Result<Self, String> {
-        let key = package(group, share)?;
-        if key.identifier == runtime {
-            return Err("the share's identifier is the runtime's".into());
-        }
-        let ids = [key.identifier.clone(), runtime.clone()];
-        let ours = key.verifying_share * lagrange_coeff_at_zero(&key.identifier, &ids);
-        let inverse = Option::<Scalar>::from(lagrange_coeff_at_zero(&runtime, &ids).invert())
-            .ok_or("the runtime's coefficient is zero")?;
-        let runtime_share = (key.verifying_key.point - ours) * inverse;
-        if point::is_identity(&runtime_share) {
-            return Err("the runtime would have no share".into());
-        }
+        let (key, runtime_share) =
+            reshare::from_share(group, &runtime, share).map_err(|e| e.to_string())?;
         Ok(Self::new(key, runtime, runtime_share))
     }
 
@@ -330,7 +318,8 @@ impl Client {
         rng: &mut (impl RngCore + CryptoRng),
     ) -> Result<(AddShareRequest, PendingShare), String> {
         let ticket = decode_ticket(&options.challenge_id)?;
-        let (key, offset) = second_share(&self.key, &self.runtime, rng)?;
+        let (key, offset) =
+            reshare::offer(&self.key, &self.runtime, rng).map_err(|e| e.to_string())?;
         // The client this will be, whose check of the runtime's answer is that it is the share
         // worked out here.
         let client = Self::from_share(
@@ -409,40 +398,6 @@ impl std::fmt::Debug for Client {
             .field("group_key", &hex::encode(self.group_key()))
             .finish_non_exhaustive()
     }
-}
-
-/// A share's key package, at the identifier an added share has: `SHA-256(Y_n) mod n`.
-fn package(group: VerifyingKey, share: Scalar) -> Result<KeyPackage, String> {
-    if bool::from(share.is_zero()) {
-        return Err("a share is never zero".into());
-    }
-    let verifying_share = point::base_mul(&share);
-    Ok(KeyPackage {
-        identifier: Identifier::derive(&point::serialize_compressed(&verifying_share))
-            .map_err(|e| e.to_string())?,
-        secret_share: share,
-        verifying_share,
-        verifying_key: group,
-        min_signers: 2,
-    })
-}
-
-/// Another share of the key `wallet` is a share of, random, and `d = λ_w·x_w − λ_n·x_n`, from
-/// which the runtime works out the share of its own that goes with it.
-///
-/// `d` tells the runtime neither share, and is secret all the same: with `x_w` it gives `x_n`.
-pub fn second_share(
-    wallet: &KeyPackage,
-    runtime: &Identifier,
-    rng: &mut (impl RngCore + CryptoRng),
-) -> Result<(KeyPackage, Scalar), String> {
-    let key = package(wallet.verifying_key.clone(), mod_n_random(rng))?;
-    let part = |k: &KeyPackage| {
-        lagrange_coeff_at_zero(&k.identifier, &[k.identifier.clone(), runtime.clone()])
-            * k.secret_share
-    };
-    let offset = part(wallet) - part(&key);
-    Ok((key, offset))
 }
 
 /// A share sent to be added, waiting for the runtime's answer.

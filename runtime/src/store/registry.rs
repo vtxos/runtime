@@ -102,7 +102,7 @@ pub struct TenantKeyRecord {
 pub type PairId = ([u8; 16], [u8; 32]);
 
 /// Another pair of a tenant's wallet key, added to the one it registered with
-/// ([`crate::signer::shares`]).
+/// ([`crate::signer::dkg::add_share`]).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ShareRecord {
     version: u32,
@@ -941,11 +941,11 @@ mod tests {
 
     /// A registered key's pair, and another added to it.
     fn added_share() -> ([u8; 16], TenantKeyRecord, ShareRecord) {
-        use crate::signer::{shares, testing};
+        use crate::signer::{dkg, testing};
         let (_, registered, wallet) = testing::enrol(&[7; 32], &[9; 16]);
         let key = registered.key;
         let (second, offset) = testing::second_share(&wallet, key.signer());
-        let added = shares::add(&key, &second.verifying_share, &offset).unwrap();
+        let added = dkg::add_share(&key, &second.verifying_share, &offset).unwrap();
         (
             crate::tenant::tenant_of(&key.group_key()),
             key.record([0; SEALED_SHARE_LEN]).unwrap(),

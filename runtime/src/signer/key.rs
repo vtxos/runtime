@@ -22,8 +22,8 @@ pub struct WalletKey {
     key_package: KeyPackage,
     public_key_package: PublicKeyPackage,
     /// What the runtime's polynomial was derived from, with the operator master: what the dealt
-    /// share is recomputed from. `None` for an added pair ([`super::shares`]): the wallet made its
-    /// share by itself, and the runtime dealt it nothing.
+    /// share is recomputed from. `None` for an added pair ([`super::dkg::add_share`]): the wallet
+    /// made its share by itself, and the runtime dealt it nothing.
     handle: Option<[u8; 16]>,
 }
 
@@ -31,36 +31,11 @@ impl WalletKey {
     pub(super) fn new(
         key_package: KeyPackage,
         public_key_package: PublicKeyPackage,
-        handle: [u8; 16],
+        handle: Option<[u8; 16]>,
     ) -> Self {
         Self {
             key_package,
             public_key_package,
-            handle: Some(handle),
-        }
-    }
-
-    /// A key from its parts: each holder's identifier and verifying share, the runtime first,
-    /// and the runtime's share.
-    pub(super) fn from_parts(
-        group: VerifyingKey,
-        (signer, signer_share): (Identifier, ProjectivePoint),
-        (wallet, wallet_share): (Identifier, ProjectivePoint),
-        secret_share: Scalar,
-        handle: Option<[u8; 16]>,
-    ) -> Self {
-        Self {
-            key_package: KeyPackage {
-                identifier: signer.clone(),
-                secret_share,
-                verifying_share: signer_share,
-                verifying_key: group.clone(),
-                min_signers: 2,
-            },
-            public_key_package: PublicKeyPackage {
-                verifying_shares: BTreeMap::from([(signer, signer_share), (wallet, wallet_share)]),
-                verifying_key: group,
-            },
             handle,
         }
     }
@@ -102,19 +77,26 @@ impl WalletKey {
                 point::deserialize_compressed(&m.verifying_share).map_err(|e| e.to_string())?;
             Ok((id, share))
         };
-        let signer = member(signer)?;
-        let wallet = member(wallet)?;
+        let (signer, signer_share) = member(signer)?;
+        let (wallet, wallet_share) = member(wallet)?;
         let group = VerifyingKey::deserialize(group_key).map_err(|e| e.to_string())?;
-        if !point::points_equal(&point::base_mul(&secret_share), &signer.1) {
+        if !point::points_equal(&point::base_mul(&secret_share), &signer_share) {
             return Err("the runtime's share is not the one its record names".into());
         }
-        Ok(Self::from_parts(
-            group,
-            signer,
-            wallet,
-            secret_share,
+        Ok(Self {
+            key_package: KeyPackage {
+                identifier: signer.clone(),
+                secret_share,
+                verifying_share: signer_share,
+                verifying_key: group.clone(),
+                min_signers: 2,
+            },
+            public_key_package: PublicKeyPackage {
+                verifying_shares: BTreeMap::from([(signer, signer_share), (wallet, wallet_share)]),
+                verifying_key: group,
+            },
             handle,
-        ))
+        })
     }
 
     /// The registry record of the pair registration made, with the runtime's share already

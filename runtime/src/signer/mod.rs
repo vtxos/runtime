@@ -8,8 +8,8 @@
 //! so nothing moves between releases.
 //!
 //! A key may have more than one pair: the one registration made, and any added since
-//! ([`shares`]). Each is named by its wallet's FROST identifier, and a call signs with the pair whose
-//! wallet share signed in for it.
+//! ([`dkg::add_share`]). Each is named by its wallet's FROST identifier, and a call signs with the
+//! pair whose wallet share signed in for it.
 //!
 //! The ABI is defined in wit/signer/signer.wit. No function accepts a tenant id, none returns the
 //! runtime's share, and every one is interactive only: the context is set on an authenticated
@@ -17,7 +17,6 @@
 
 pub mod dkg;
 mod key;
-pub mod shares;
 pub mod signing;
 #[cfg(any(test, feature = "testing"))]
 pub mod testing;
@@ -441,7 +440,7 @@ mod tests {
             .await
             .unwrap();
         let (second, offset) = testing::second_share(&first, one.signer());
-        let two = shares::add(&one, &second.verifying_share, &offset).unwrap();
+        let two = dkg::add_share(&one, &second.verifying_share, &offset).unwrap();
         let sealed = seal_share(&MASTER, &tenant, two.secret_share()).unwrap();
         fs.registry()
             .add_share(tenant, two.share_record(sealed))
