@@ -256,7 +256,7 @@ mod tests {
         let (wallet, registered, kp) = enrol(&MASTER, &HANDLE);
         assert_eq!(registered.key.group_key(), kp.verifying_key.serialize());
         assert_eq!(registered.key.wallet(), wallet.id());
-        assert_eq!(registered.key.handle(), &HANDLE);
+        assert_eq!(registered.key.handle(), Some(&HANDLE));
     }
 
     #[test]

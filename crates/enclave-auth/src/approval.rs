@@ -9,6 +9,7 @@
 //! m = SHA-256("aegira/approval/v1" ‖ for each field: u32-be length ‖ bytes)
 //!   register: "register", registration_id, X, id_w, certificate
 //!   request:  "request",  challenge_id, X, id_w, certificate, method, path, query
+//!   share:    "share",    challenge_id, X, id_w, certificate, Y_n, d
 //! ```
 //!
 //! Both ids are tickets the runtime issued (a nonce, an expiry and a MAC under the runtime's
@@ -77,6 +78,28 @@ pub fn register(
     message(&[b"register", registration_id, group_key, wallet, certificate])
 }
 
+/// The message that adds another share to a wallet key: `share` is the new share's public point
+/// `Y_n`, `offset` is `d` ([`crate::client::second_share`]), and `wallet` is the share that
+/// approves it. Both values are signed, so neither can be changed on the way.
+pub fn add_share(
+    challenge_id: &[u8],
+    group_key: &[u8; 33],
+    wallet: &[u8; 32],
+    certificate: &[u8; 32],
+    share: &[u8; 33],
+    offset: &[u8; 32],
+) -> [u8; 32] {
+    message(&[
+        b"share",
+        challenge_id,
+        group_key,
+        wallet,
+        certificate,
+        share,
+        offset,
+    ])
+}
+
 fn message(fields: &[&[u8]]) -> [u8; 32] {
     let mut hash = Sha256::new();
     hash.update(TAG);
@@ -116,9 +139,21 @@ mod tests {
             hex::encode(register(&REGISTRATION, &[2; 33], &[1; 32], &NO_CERTIFICATE)),
             REGISTER
         );
+        assert_eq!(
+            hex::encode(add_share(
+                &CHALLENGE,
+                &[2; 33],
+                &[1; 32],
+                &NO_CERTIFICATE,
+                &[3; 33],
+                &[4; 32]
+            )),
+            SHARE
+        );
     }
 
     const REQUEST: &str = "8b72076c84cba666f06bef893928b2fa36b1a1a2b2934404e2e10e9d1ddffe70";
+    const SHARE: &str = "40d98ddf57e633b8e607372195df5c11deb595c2edf11497ee07e2bdf3b81b04";
     const REGISTER: &str = "bfae038300752fe6d01b16dfd27973904dc83333cb01a2a03793630c4130c663";
 
     /// No query, an empty one and a real one are three different requests.

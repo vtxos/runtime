@@ -35,6 +35,8 @@ use std::collections::HashMap;
 use std::sync::Mutex;
 use std::time::{Duration, Instant};
 
+use super::gate::Verified;
+
 /// How long a token may sit unused before it is worthless.
 ///
 /// This bounds the time to *start* an interaction, and is deliberately not the
@@ -77,7 +79,7 @@ impl InteractionScope {
 
 /// What an approval was recorded as.
 struct Granted {
-    tenant_id: [u8; 16],
+    who: Verified,
     scope: InteractionScope,
     expires: Instant,
 }
@@ -137,7 +139,7 @@ impl TokenStore {
     pub fn issue(
         &self,
         token: &[u8],
-        tenant_id: [u8; 16],
+        who: Verified,
         scope: InteractionScope,
     ) -> Result<(), TokenError> {
         let now = Instant::now();
@@ -149,7 +151,7 @@ impl TokenStore {
         granted.insert(
             nitro_attestation::sha256(token),
             Granted {
-                tenant_id,
+                who,
                 scope,
                 expires: now + self.ttl,
             },
@@ -164,7 +166,7 @@ impl TokenStore {
     /// same token reach the `remove` in some order and exactly one finds it —
     /// which is what makes "one interaction" true under concurrency rather than
     /// only in a diagram.
-    pub fn redeem(&self, token: &[u8], scope: &InteractionScope) -> Result<[u8; 16], TokenError> {
+    pub fn redeem(&self, token: &[u8], scope: &InteractionScope) -> Result<Verified, TokenError> {
         let mut granted = self.granted.lock().expect("token store poisoned");
         let entry = granted
             .remove(&nitro_attestation::sha256(token))
@@ -175,7 +177,7 @@ impl TokenStore {
         if &entry.scope != scope {
             return Err(TokenError::WrongInteraction);
         }
-        Ok(entry.tenant_id)
+        Ok(entry.who)
     }
 
     pub fn outstanding(&self) -> usize {
@@ -190,6 +192,13 @@ impl TokenStore {
 mod tests {
     use super::*;
 
+    fn who(tenant_id: [u8; 16]) -> Verified {
+        Verified {
+            tenant_id,
+            wallet: [1; 32],
+        }
+    }
+
     fn scope() -> InteractionScope {
         InteractionScope::new("POST", "/sign", None)
     }
@@ -201,15 +210,15 @@ mod tests {
     #[test]
     fn a_token_is_good_for_the_interaction_it_was_issued_for() {
         let s = store();
-        s.issue(b"a-token", [7u8; 16], scope()).unwrap();
-        assert_eq!(s.redeem(b"a-token", &scope()).unwrap(), [7u8; 16]);
+        s.issue(b"a-token", who([7u8; 16]), scope()).unwrap();
+        assert_eq!(s.redeem(b"a-token", &scope()).unwrap(), who([7u8; 16]));
     }
 
     /// **One interaction.** The second attempt has nothing to find.
     #[test]
     fn a_token_cannot_be_spent_twice() {
         let s = store();
-        s.issue(b"a-token", [7u8; 16], scope()).unwrap();
+        s.issue(b"a-token", who([7u8; 16]), scope()).unwrap();
         s.redeem(b"a-token", &scope()).unwrap();
         assert_eq!(s.redeem(b"a-token", &scope()), Err(TokenError::Unknown));
     }
@@ -224,7 +233,7 @@ mod tests {
             InteractionScope::new("POST", "/sign", Some("all=true")),
         ] {
             let s = store();
-            s.issue(b"a-token", [7u8; 16], scope()).unwrap();
+            s.issue(b"a-token", who([7u8; 16]), scope()).unwrap();
             assert_eq!(
                 s.redeem(b"a-token", &wrong),
                 Err(TokenError::WrongInteraction),
@@ -239,7 +248,7 @@ mod tests {
     #[test]
     fn a_token_offered_for_the_wrong_route_is_still_gone() {
         let s = store();
-        s.issue(b"a-token", [7u8; 16], scope()).unwrap();
+        s.issue(b"a-token", who([7u8; 16]), scope()).unwrap();
         let wrong = InteractionScope::new("POST", "/withdraw", None);
         assert_eq!(
             s.redeem(b"a-token", &wrong),
@@ -255,7 +264,7 @@ mod tests {
     #[test]
     fn an_expired_token_is_refused_and_destroyed_by_the_attempt() {
         let s = TokenStore::new(Duration::from_millis(1), DEFAULT_CAPACITY);
-        s.issue(b"a-token", [7u8; 16], scope()).unwrap();
+        s.issue(b"a-token", who([7u8; 16]), scope()).unwrap();
         std::thread::sleep(Duration::from_millis(5));
         assert_eq!(s.redeem(b"a-token", &scope()), Err(TokenError::Expired));
         assert_eq!(s.redeem(b"a-token", &scope()), Err(TokenError::Unknown));
@@ -265,29 +274,32 @@ mod tests {
     #[test]
     fn a_full_store_refuses_rather_than_evicting() {
         let s = TokenStore::new(DEFAULT_TTL, 2);
-        s.issue(b"one", [1u8; 16], scope()).unwrap();
-        s.issue(b"two", [2u8; 16], scope()).unwrap();
-        assert_eq!(s.issue(b"three", [3u8; 16], scope()), Err(TokenError::Full));
+        s.issue(b"one", who([1u8; 16]), scope()).unwrap();
+        s.issue(b"two", who([2u8; 16]), scope()).unwrap();
+        assert_eq!(
+            s.issue(b"three", who([3u8; 16]), scope()),
+            Err(TokenError::Full)
+        );
         // And the two that were there are untouched.
-        assert_eq!(s.redeem(b"one", &scope()).unwrap(), [1u8; 16]);
-        assert_eq!(s.redeem(b"two", &scope()).unwrap(), [2u8; 16]);
+        assert_eq!(s.redeem(b"one", &scope()).unwrap(), who([1u8; 16]));
+        assert_eq!(s.redeem(b"two", &scope()).unwrap(), who([2u8; 16]));
     }
 
     /// Two tenants' approvals never resolve to each other.
     #[test]
     fn a_token_resolves_only_to_its_own_tenant() {
         let s = store();
-        s.issue(b"alices", [0xaa; 16], scope()).unwrap();
-        s.issue(b"bobs", [0xbb; 16], scope()).unwrap();
-        assert_eq!(s.redeem(b"alices", &scope()).unwrap(), [0xaa; 16]);
-        assert_eq!(s.redeem(b"bobs", &scope()).unwrap(), [0xbb; 16]);
+        s.issue(b"alices", who([0xaa; 16]), scope()).unwrap();
+        s.issue(b"bobs", who([0xbb; 16]), scope()).unwrap();
+        assert_eq!(s.redeem(b"alices", &scope()).unwrap(), who([0xaa; 16]));
+        assert_eq!(s.redeem(b"bobs", &scope()).unwrap(), who([0xbb; 16]));
     }
 
     /// Nothing outlives the enclave that issued it.
     #[test]
     fn an_unused_token_does_not_survive_a_restart() {
         let before = store();
-        before.issue(b"a-token", [7u8; 16], scope()).unwrap();
+        before.issue(b"a-token", who([7u8; 16]), scope()).unwrap();
         let after = store();
         assert_eq!(
             after.redeem(b"a-token", &scope()),
@@ -302,7 +314,7 @@ mod tests {
         use std::sync::Arc;
         for _ in 0..25 {
             let s = Arc::new(store());
-            s.issue(b"a-token", [7u8; 16], scope()).unwrap();
+            s.issue(b"a-token", who([7u8; 16]), scope()).unwrap();
             let winners: usize = std::thread::scope(|scope_| {
                 let handles: Vec<_> = (0..8)
                     .map(|_| {

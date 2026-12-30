@@ -7,6 +7,7 @@
 //! that mints approvals should be reachable in a production image.
 
 use enclave_auth::client as auth;
+pub use enclave_auth::wire::ADD_SHARE_PATH;
 use serde_json::Value;
 use threshold::identifier::Identifier;
 use threshold::keys::{KeyPackage, VerifyingKey};
@@ -118,6 +119,19 @@ impl Client {
         Ok((to_json(&body), SignIn(sign_in)))
     }
 
+    /// `shares/add`'s body: a new share of this key, approved by this one. `options` is
+    /// `request/options`' answer for a `POST` to [`ADD_SHARE_PATH`].
+    pub fn add_share_body(
+        &self,
+        options: &Value,
+        certificate: &[u8; 32],
+    ) -> Result<(Value, PendingShare), String> {
+        let (body, pending) = self
+            .0
+            .add_share(&from_json(options)?, certificate, &mut Rng)?;
+        Ok((to_json(&body), PendingShare(pending)))
+    }
+
     /// The client, as `wallet-client` keeps it between runs.
     pub fn save(&self) -> Value {
         let key = self.0.key_package();
@@ -150,6 +164,16 @@ impl Client {
             min_signers: 2,
         };
         Ok(Client(auth::Client::new(key, runtime, runtime_share)))
+    }
+}
+
+/// A share sent to be added, waiting for the runtime's answer.
+pub struct PendingShare(auth::PendingShare);
+
+impl PendingShare {
+    /// The new share's client, checked against the runtime's half.
+    pub fn finish(self, answer: &Value) -> Result<Client, String> {
+        Ok(Client(self.0.finish(&from_json(answer)?)?))
     }
 }
 

@@ -111,7 +111,8 @@ The app has to keep:
 `id_w` ([below](#registering)), so the same app polynomial registered again
 makes the same key and lands on the same tenant, data and all. An app that
 derives its polynomial from a passkey recovers the wallet on a new phone by
-registering. Without the polynomial the tenant is lost, and a revoked tenant
+registering. Without the polynomial, or a share
+[added](#adding-a-share) beforehand, the tenant is lost, and a revoked tenant
 stays revoked.
 
 **Never deal one line at two points.** `f_w(id_c)` at two runtime identifiers
@@ -206,6 +207,58 @@ key. The runtime stores only the handle.
 
 **Before the operator master is provisioned**, `register/options` answers 503.
 
+### Adding a share
+
+A wallet key can have more than one 2-of-2. An app that is signed in with one
+share can make another, to keep on a recovery card for example. `X` stays the
+same, and with it the tenant, its data and `k`. The first pair goes on working.
+
+The app picks a random `x_n`. Its public point is `Y_n = x_n·G`, and its
+identifier `id_n = SHA-256(compressed Y_n) mod n`. The runtime needs one number
+from the app to work out its own half, at the same `id_c`:
+
+```
+d    = λ_w·x_w − λ_n·x_n            the app
+x_c' = (d + λ_c·x_c) / λ_c'         the runtime
+X    = λ_n·Y_n + λ_c'·Y_c'          both check
+```
+
+`λ_w, λ_c` are the Lagrange coefficients at zero over `{id_w, id_c}`, and
+`λ_n, λ_c'` over `{id_n, id_c}`.
+
+```
+1.  POST /auth/request/options
+    {"group_key": "<X, hex>", "method": "POST", "path": "/auth/shares/add", "query": null}
+      → 200 {"challenge_id": "..."}  + header x-enclave-attestation
+
+2.  verify that document against this connection (Step 2, below),
+    and pin the certificate the connection was served
+
+3.  POST /auth/shares/add                          — on the pinned certificate only
+    {"challenge_id": "...",
+     "group_key": "<X, hex>",
+     "wallet": "<id_w, hex: the share that approves>",
+     "share": "<Y_n, compressed, hex>",
+     "offset": "<d, hex, 32 bytes>",
+     "signature": "<hex, 64 bytes: BIP-340 by x_w over the share message>"}
+      → 200 {"runtime_share": "<Y_c', compressed, hex>"}
+```
+
+- **`d` is secret.** It tells the runtime neither share, but anyone who also has
+  `x_w` can work out `x_n` from it. Send it only on the pinned certificate, and
+  never log it.
+- `x_n` itself is never sent.
+- To use the new share, the app needs `X`, `id_c` and `x_n`. The rest follows
+  from them, `Y_c'` included. `vtxos-client` stores those three as 96 bytes.
+  They hold the share itself, so encrypt them.
+- **An added share is permanent.** There is no call to remove one. It can do
+  whatever the first share can, adding another included.
+- `register/*` does not bring an added share back: that is only for the share
+  the app's polynomial makes.
+- Shares of two pairs do not combine.
+- Refusals of who is asking are the usual 401. Numbers that do not make a share
+  of `X` get a 400, and nothing is kept.
+
 ### Signing in
 
 Each request takes three calls, because the approval is bound to the request
@@ -224,7 +277,8 @@ been checked.
 
 3.  POST /auth/request/verify                      — on the pinned certificate only
     {"challenge_id": "...",
-     "group_key": "<X, hex>", "method": "POST", "path": "/sign", "query": null,
+     "group_key": "<X, hex>", "wallet": "<id_w, hex: the share that signs>",
+     "method": "POST", "path": "/sign", "query": null,
      "signature": "<hex, 64 bytes: BIP-340 by x_w over the request message>",
      "ecdh": {<the app's partial>}}
       → 200 {"token": "...", "expires_in_secs": 60, "ecdh": {<the runtime's partial>}}
@@ -256,6 +310,7 @@ other connection is refused.
 "a fresh signature bound to this request is required", and it carries no
 document. That covers:
 - an unknown or revoked tenant;
+- a share the tenant's key does not have;
 - a wrong signature;
 - a signature naming another certificate;
 - a used or expired challenge;
@@ -284,12 +339,14 @@ m = SHA-256("aegira/approval/v1" ‖ for each field: u32-be length ‖ bytes)
 
 register:  "register", registration_id, X, id_w, certificate
 request:   "request",  challenge_id,    X, id_w, certificate, method, path, query
+share:     "share",    challenge_id,    X, id_w, certificate, Y_n, d
 ```
 
 The fields:
 - `registration_id`, `challenge_id`: the decoded ticket, 56 bytes, as received.
 - `X`: compressed, 33 bytes.
-- `id_w`: the app's FROST identifier, 32 bytes, big-endian.
+- `id_w`: the FROST identifier of the share that signs, 32 bytes, big-endian.
+- `Y_n`, `d`: as sent to `shares/add`, decoded: 33 bytes and 32.
 - `certificate`: SHA-256 of the DER of the certificate this TLS connection was
   served. This is the value a document's `user_data` binds.
 - `method`, `path`, `query`: as sent to `request/options`. A query is `0x00`
@@ -307,6 +364,7 @@ Test vectors, with `X` = `02` × 33, `id_w` = `01` × 32 and a certificate hash 
 |---|---|---|
 | register | `registration_id` = `07` × 56 | `bfae038300752fe6d01b16dfd27973904dc83333cb01a2a03793630c4130c663` |
 | request | `challenge_id` = `09` × 56, `POST /sign`, no query | `8b72076c84cba666f06bef893928b2fa36b1a1a2b2934404e2e10e9d1ddffe70` |
+| share | `challenge_id` = `09` × 56, `Y_n` = `03` × 33, `d` = `04` × 32 | `40d98ddf57e633b8e607372195df5c11deb595c2edf11497ee07e2bdf3b81b04` |
 
 ### The tenant key
 

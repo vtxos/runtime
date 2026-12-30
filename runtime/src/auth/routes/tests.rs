@@ -388,6 +388,204 @@ async fn after_a_restart_a_sign_in_opens_the_pool() {
     assert!(fs.is_attached(client.tenant()));
 }
 
+/// `shares/add`, approved by `client`; `edit` changes the signed body before it is sent. Back:
+/// the answer, and the new share's client when it worked.
+async fn add_share_with(
+    endpoints: &AuthEndpoints,
+    client: &Client,
+    edit: impl FnOnce(&mut Value),
+) -> (u16, Value, Option<Client>) {
+    let (status, options, attested) = post(
+        endpoints,
+        "/auth/request/options",
+        &client.options_body("POST", ADD_SHARE_PATH, None),
+    )
+    .await;
+    assert_eq!(status, 200, "{options}");
+    assert!(attested);
+    let (mut body, pending) = client.add_share_body(&options, &CERTIFICATE).unwrap();
+    edit(&mut body);
+    let (status, answer, attested) = post(endpoints, ADD_SHARE_PATH, &body).await;
+    assert!(!attested, "answers on a connection already checked");
+    let added = (status == 200).then(|| pending.finish(&answer).unwrap());
+    (status, answer, added)
+}
+
+async fn add_share(endpoints: &AuthEndpoints, client: &Client) -> Client {
+    let (status, answer, added) = add_share_with(endpoints, client, |_| {}).await;
+    assert_eq!(status, 200, "{answer}");
+    added.unwrap()
+}
+
+/// Either share signs in to the one tenant and opens the one pool, before and after a restart,
+/// and the token says which share it was.
+#[tokio::test]
+async fn an_added_share_signs_in_beside_the_first() {
+    let disk = Disk::scratch().unwrap();
+    let roots: Arc<dyn Backend> = Arc::new(crate::store::backend::memory::MemoryBackend::new());
+    let (first, _) = boot(&disk, roots.clone()).await;
+    let (client, registered) = register(&first).await;
+    let second = add_share(&first, &client).await;
+    assert_eq!(second.tenant(), client.tenant());
+    // An added share may add another.
+    let third = add_share(&first, &second).await;
+
+    let sign_in_both = |endpoints: AuthEndpoints| {
+        let clients = [third.clone(), second.clone(), client.clone()];
+        async move {
+            for client in clients {
+                let (status, answer, _, k) = sign_in_with(&endpoints, &client, |_| {}).await;
+                assert_eq!(status, 200, "{answer}");
+                assert_eq!(k.unwrap(), registered);
+                let request = hyper::Request::builder()
+                    .method("POST")
+                    .uri("https://enclave.test/sign")
+                    .header(
+                        "authorization",
+                        format!("Bearer {}", answer["token"].as_str().unwrap()),
+                    )
+                    .body(())
+                    .unwrap();
+                assert_eq!(
+                    endpoints.gate.redeem(&request).unwrap(),
+                    Verified {
+                        tenant_id: client.tenant(),
+                        wallet: client.key_package().identifier.serialize(),
+                    }
+                );
+            }
+        }
+    };
+    sign_in_both(first).await;
+    // The added share goes first, so it is what opens the pool after the restart.
+    let (restarted, _) = boot(&disk, roots).await;
+    sign_in_both(restarted).await;
+}
+
+/// A sign-in is checked against the share it names: one holder cannot pass for the other.
+#[tokio::test]
+async fn a_share_cannot_sign_in_as_another() {
+    let (endpoints, _) = fresh().await;
+    let (client, _) = register(&endpoints).await;
+    let second = add_share(&endpoints, &client).await;
+    for (who, other) in [(&client, &second), (&second, &client)] {
+        let name = hex::encode(other.key_package().identifier.serialize());
+        let (status, answer, _, _) =
+            sign_in_with(&endpoints, who, |b| b["wallet"] = Value::String(name)).await;
+        assert_eq!(status, 401, "{answer}");
+    }
+}
+
+/// Whatever was changed after it was signed, or signed by nobody who may, adds nothing.
+#[tokio::test]
+async fn a_share_nobody_approved_is_refused() {
+    let (endpoints, fs) = fresh().await;
+    let (client, _) = register(&endpoints).await;
+    let (other, _) = register(&endpoints).await;
+    let point = hex::encode(client.group_key());
+    type Edit = Box<dyn FnOnce(&mut Value)>;
+    let edits: [(&str, Edit); 5] = [
+        (
+            "another share",
+            Box::new(|b| b["share"] = Value::String(point)),
+        ),
+        (
+            "another offset",
+            Box::new(|b| b["offset"] = Value::String("05".repeat(32))),
+        ),
+        (
+            "a bad signature",
+            Box::new(|b| b["signature"] = Value::String("00".repeat(64))),
+        ),
+        (
+            "a share the key does not have",
+            Box::new(|b| b["wallet"] = Value::String("03".repeat(32))),
+        ),
+        (
+            "another tenant's key",
+            Box::new(move |b| b["group_key"] = Value::String(hex::encode(other.group_key()))),
+        ),
+    ];
+    for (what, edit) in edits {
+        let mut new = Value::Null;
+        let (status, answer, _) = add_share_with(&endpoints, &client, |b| {
+            edit(b);
+            new = b["share"].clone();
+        })
+        .await;
+        assert_eq!(status, 401, "{what}: {answer}");
+        let new = hex::decode(new.as_str().unwrap()).unwrap();
+        let id = threshold::identifier::Identifier::derive(&new)
+            .unwrap()
+            .serialize();
+        let kept = fs.registry().share(client.tenant(), id).await.unwrap();
+        assert!(kept.is_none(), "{what} was kept");
+    }
+    let (status, _, _) = add_share_with(&endpoints, &client, |b| {
+        b["offset"] = Value::String("ff".repeat(32))
+    })
+    .await;
+    assert_eq!(status, 400, "an offset past the group order");
+}
+
+/// Properly signed, but the numbers do not make a share of the key: refused, and not kept.
+#[tokio::test]
+async fn an_approved_share_that_does_not_add_up_is_refused() {
+    let (endpoints, fs) = fresh().await;
+    let (client, _) = register(&endpoints).await;
+    let options = client.options_body("POST", ADD_SHARE_PATH, None);
+    let (_, options, _) = post(&endpoints, "/auth/request/options", &options).await;
+    let (mut body, _) = client.add_share_body(&options, &CERTIFICATE).unwrap();
+    let array = |v: &Value| hex::decode(v.as_str().unwrap()).unwrap();
+    let share: [u8; 33] = array(&body["share"]).try_into().unwrap();
+    let ticket = decode_ticket(options["challenge_id"].as_str().unwrap()).unwrap();
+    let message = approval::add_share(
+        &ticket,
+        &client.group_key(),
+        &client.key_package().identifier.serialize(),
+        &CERTIFICATE,
+        &share,
+        &[5; 32],
+    );
+    let secret = threshold::scalar::scalar_to_bytes(&client.key_package().secret_share);
+    let signer = threshold::auth::AuthSigner::from_secret_bytes(&secret).unwrap();
+    body["offset"] = Value::String("05".repeat(32));
+    body["signature"] = Value::String(hex::encode(signer.sign(&message)));
+    let (status, answer, _) = post(&endpoints, ADD_SHARE_PATH, &body).await;
+    assert_eq!(status, 400, "{answer}");
+    let id = threshold::identifier::Identifier::derive(&share)
+        .unwrap()
+        .serialize();
+    assert!(fs
+        .registry()
+        .share(client.tenant(), id)
+        .await
+        .unwrap()
+        .is_none());
+}
+
+/// One approval adds one share once, only through this call, and a revoked tenant adds none.
+#[tokio::test]
+async fn an_approval_to_add_a_share_is_good_once_and_only_there() {
+    let (endpoints, fs) = fresh().await;
+    let (client, _) = register(&endpoints).await;
+    let mut sent = Value::Null;
+    let (status, _, _) = add_share_with(&endpoints, &client, |b| sent = b.clone()).await;
+    assert_eq!(status, 200);
+    let (status, _, _) = post(&endpoints, ADD_SHARE_PATH, &sent).await;
+    assert_eq!(status, 401, "replayed");
+
+    // A challenge for another interaction does not add a share.
+    let options = challenge(&endpoints, &client).await;
+    let (body, _) = client.add_share_body(&options, &CERTIFICATE).unwrap();
+    let (status, _, _) = post(&endpoints, ADD_SHARE_PATH, &body).await;
+    assert_eq!(status, 401);
+
+    fs.registry().revoke(client.tenant()).await.unwrap();
+    let (status, _, _) = add_share_with(&endpoints, &client, |_| {}).await;
+    assert_eq!(status, 401, "revoked");
+}
+
 /// Every refusal of who is asking is the same 401, unattested.
 #[tokio::test]
 async fn refused_sign_ins_are_indistinguishable() {
@@ -398,7 +596,11 @@ async fn refused_sign_ins_are_indistinguishable() {
         register(&other).await.0
     };
     type Edit = Box<dyn FnOnce(&mut Value)>;
-    let edits: [(&str, Edit); 4] = [
+    let edits: [(&str, Edit); 5] = [
+        (
+            "a share the key does not have",
+            Box::new(|b| b["wallet"] = Value::String("03".repeat(32))),
+        ),
         (
             "a bad signature",
             Box::new(|b| b["signature"] = Value::String("00".repeat(64))),

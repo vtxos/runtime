@@ -56,7 +56,7 @@ use std::sync::Arc;
 use anyhow::{bail, Context, Result};
 use base64::Engine as _;
 use clap::{Parser, Subcommand};
-use enclave_runtime::auth::client::{Client, Registering};
+use enclave_runtime::auth::client::{Client, Registering, ADD_SHARE_PATH};
 use enclave_runtime::auth::ATTESTED_CALLS;
 
 #[derive(Parser, Debug)]
@@ -140,6 +140,12 @@ struct Cli {
 enum Command {
     /// Register a new wallet key, which creates a new tenant.
     Enrol,
+    /// Add another share to the wallet key, and keep it as a client of its own.
+    AddShare {
+        /// Where the new share is written: a `--state` for later invocations.
+        #[arg(long)]
+        to: PathBuf,
+    },
     /// A signed GET.
     Get {
         #[arg(long)]
@@ -178,8 +184,13 @@ fn main() -> Result<()> {
     match &cli.command {
         Command::Enrol => {
             let client = enrol(&cli)?;
-            save(&cli, &client)?;
+            save(&cli.state, &client)?;
             println!("enrolled {}", hex::encode(client.tenant()));
+        }
+        Command::AddShare { to } => {
+            let added = add_share(&cli, &load(&cli)?)?;
+            save(to, &added)?;
+            println!("added a share of {}", hex::encode(added.tenant()));
         }
         Command::Get { path } => {
             let client = load(&cli)?;
@@ -215,9 +226,9 @@ fn load(cli: &Cli) -> Result<Client> {
     Client::load(&saved).map_err(anyhow::Error::msg)
 }
 
-fn save(cli: &Cli, client: &Client) -> Result<()> {
-    std::fs::write(&cli.state, serde_json::to_vec(&client.save())?)
-        .with_context(|| format!("writing {}", cli.state.display()))
+fn save(to: &Path, client: &Client) -> Result<()> {
+    std::fs::write(to, serde_json::to_vec(&client.save())?)
+        .with_context(|| format!("writing {}", to.display()))
 }
 
 /// Registration: the wallet's commitment to an enclave nobody has vouched for yet, whose
@@ -247,6 +258,24 @@ fn enrol(cli: &Cli) -> Result<Client> {
         .finish(&answer.json()?)
         .map_err(anyhow::Error::msg)?;
     Ok(client)
+}
+
+/// Another share of `client`'s key, approved by the one it holds: a challenge whose attested
+/// answer is checked first, as a sign-in's is.
+fn add_share(cli: &Cli, client: &Client) -> Result<Client> {
+    let (options, pin) = challenge(cli, client, "POST", ADD_SHARE_PATH, None)?;
+    let connection = connect(cli, Some(&pin))?;
+    let (body, pending) = client
+        .add_share_body(&options, &connection.served())
+        .map_err(anyhow::Error::msg)?;
+    let answer = connection.post(cli, ADD_SHARE_PATH, &body)?;
+    anyhow::ensure!(
+        answer.status == 200,
+        "the share was refused: {} {}",
+        answer.status,
+        answer.body
+    );
+    pending.finish(&answer.json()?).map_err(anyhow::Error::msg)
 }
 
 /// Sign in for one interaction and make it.

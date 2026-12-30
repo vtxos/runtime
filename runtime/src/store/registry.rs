@@ -2,6 +2,7 @@
 //!
 //! ```text
 //!   tenants/<tid>                        the tenant's wallet key and place         once
+//!   shares/<tid>/<id_w>                  another pair of that key, by its wallet   once
 //!   revoked/<tid>                        a marker                                  once
 //!   regions/<r>                          which tenant and pool hold region r       once
 //!   versions/<vid>/tenant-keys/<tid>     the tenant's key, sealed to this release  rewritable
@@ -44,6 +45,7 @@ use crate::store::crypto::VersionKeys;
 use crate::tenant::{TenantKey, ANONYMOUS};
 
 const TENANT_VERSION: u32 = 4;
+const SHARE_VERSION: u32 = 1;
 const CLAIM_VERSION: u32 = 1;
 const CACHE_VERSION: u32 = 1;
 
@@ -96,6 +98,41 @@ pub struct TenantKeyRecord {
     pub share: [u8; SEALED_SHARE_LEN],
 }
 
+/// Which pair of which tenant's wallet key: the tenant, and the wallet's FROST identifier.
+pub type PairId = ([u8; 16], [u8; 32]);
+
+/// Another pair of a tenant's wallet key, added to the one it registered with
+/// ([`crate::signer::shares`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ShareRecord {
+    version: u32,
+    #[serde(with = "hex_bytes")]
+    pub group_key: [u8; 33],
+    pub signer: Member,
+    /// The client: its identifier names the record.
+    pub wallet: Member,
+    /// The runtime's share, sealed as [`TenantKeyRecord::share`] is.
+    #[serde(with = "hex_bytes")]
+    pub share: [u8; SEALED_SHARE_LEN],
+}
+
+impl ShareRecord {
+    pub fn new(
+        group_key: [u8; 33],
+        signer: Member,
+        wallet: Member,
+        share: [u8; SEALED_SHARE_LEN],
+    ) -> Self {
+        ShareRecord {
+            version: SHARE_VERSION,
+            group_key,
+            signer,
+            wallet,
+            share,
+        }
+    }
+}
+
 /// A registered tenant.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct TenantRecord {
@@ -142,6 +179,9 @@ pub struct Registry {
     vid: [u8; 32],
     version_keys: Arc<VersionKeys>,
     tenants: Mutex<HashMap<[u8; 16], TenantRecord>>,
+    /// Added pairs, by tenant and wallet identifier. Only ones on record: a write-once record
+    /// never changes, and an absent one may appear.
+    shares: Mutex<HashMap<PairId, ShareRecord>>,
     absent: Mutex<HashMap<[u8; 16], Instant>>,
     /// Every answer, both ways: only this enclave writes a revocation, so one
     /// read per tenant per boot is enough.
@@ -181,6 +221,7 @@ impl Registry {
             vid,
             version_keys,
             tenants: Mutex::new(HashMap::new()),
+            shares: Mutex::new(HashMap::new()),
             absent: Mutex::new(HashMap::new()),
             revoked: Mutex::new(HashMap::new()),
             claiming: tokio::sync::Mutex::new(()),
@@ -201,6 +242,15 @@ impl Registry {
 
     fn tenant_key(&self, tenant: &[u8; 16]) -> String {
         format!("{}tenants/{}", self.prefix, hex::encode(tenant))
+    }
+
+    fn share_key(&self, tenant: &[u8; 16], wallet: &[u8; 32]) -> String {
+        format!(
+            "{}shares/{}/{}",
+            self.prefix,
+            hex::encode(tenant),
+            hex::encode(wallet)
+        )
     }
 
     fn revoked_key(&self, tenant: &[u8; 16]) -> String {
@@ -328,6 +378,68 @@ impl Registry {
             .expect("registry poisoned")
             .insert(tenant, record.clone());
         Ok(record)
+    }
+
+    /// The pair of `tenant`'s wallet key that was added for `wallet`, or `None`. Checked as a
+    /// tenant's own record is, and to be the one its name says.
+    pub async fn share(&self, tenant: [u8; 16], wallet: [u8; 32]) -> Result<Option<ShareRecord>> {
+        let id = (tenant, wallet);
+        if let Some(hit) = self.shares.lock().expect("registry poisoned").get(&id) {
+            return Ok(Some(hit.clone()));
+        }
+        let Some(bytes) = self.read(&self.share_key(&tenant, &wallet)).await? else {
+            return Ok(None);
+        };
+        let record: ShareRecord =
+            ciborium::from_reader(bytes.as_ref()).context("decoding a share record")?;
+        ensure!(
+            record.version == SHARE_VERSION,
+            "share record is version {}, this build understands {SHARE_VERSION}",
+            record.version
+        );
+        check_pair(tenant, &record.group_key, &record.signer, &record.wallet)?;
+        ensure!(
+            record.wallet.identifier == wallet,
+            "a share record of tenant {} holds another wallet's share",
+            hex::encode(tenant)
+        );
+        self.shares
+            .lock()
+            .expect("registry poisoned")
+            .insert(id, record.clone());
+        Ok(Some(record))
+    }
+
+    /// Keep another pair of a registered tenant's wallet key. Adding the same pair again, as a
+    /// client does that never saw the first answer, is not an error: the record there is kept.
+    pub async fn add_share(&self, tenant: [u8; 16], record: ShareRecord) -> Result<()> {
+        check_pair(tenant, &record.group_key, &record.signer, &record.wallet)?;
+        let registered = self
+            .tenant(tenant)
+            .await?
+            .with_context(|| format!("tenant {} is not registered", hex::encode(tenant)))?;
+        let wallet = record.wallet.identifier;
+        ensure!(
+            registered.key.wallet.identifier != wallet,
+            "that share is the one tenant {} registered with",
+            hex::encode(tenant)
+        );
+        let mut body = Vec::new();
+        ciborium::into_writer(&record, &mut body).context("encoding a share record")?;
+        self.write_once(&self.share_key(&tenant, &wallet), body)
+            .await?;
+        // Won or lost, what is on record is what counts. The sealed share's nonce is random, so
+        // only the public parts are compared: they fix the share.
+        let kept = self
+            .share(tenant, wallet)
+            .await?
+            .context("a share record just written is not there")?;
+        ensure!(
+            kept.signer == record.signer && kept.wallet == record.wallet,
+            "another pair is on record for that share of tenant {}",
+            hex::encode(tenant)
+        );
+        Ok(())
     }
 
     /// Mark a tenant unusable for good. Written once and never removed, so no
@@ -580,17 +692,27 @@ impl Registry {
 /// does not add up: `X` must be even-Y, its tenant must be this one, the two
 /// holders distinct, and `X` what their verifying shares interpolate to.
 fn check_key(tenant: [u8; 16], key: &TenantKeyRecord) -> Result<()> {
+    check_pair(tenant, &key.group_key, &key.signer, &key.wallet)
+}
+
+/// [`check_key`], for any pair of a tenant's wallet key.
+fn check_pair(
+    tenant: [u8; 16],
+    group_key: &[u8; 33],
+    signer: &Member,
+    wallet: &Member,
+) -> Result<()> {
     use threshold::identifier::Identifier;
     use threshold::lagrange::lagrange_coeff_at_zero;
     use threshold::point;
 
     ensure!(
-        key.group_key[0] == 0x02,
+        group_key[0] == 0x02,
         "the wallet key of tenant {} is not even-Y",
         hex::encode(tenant)
     );
     ensure!(
-        crate::tenant::tenant_of(&key.group_key) == tenant,
+        crate::tenant::tenant_of(group_key) == tenant,
         "the record for tenant {} holds the wallet key of another tenant",
         hex::encode(tenant)
     );
@@ -601,10 +723,10 @@ fn check_key(tenant: [u8; 16], key: &TenantKeyRecord) -> Result<()> {
             .map_err(|e| anyhow::anyhow!("a verifying share: {e}"))?;
         Ok((id, share))
     };
-    let (signer, signer_share) = decode(&key.signer)?;
-    let (wallet, wallet_share) = decode(&key.wallet)?;
+    let (signer, signer_share) = decode(signer)?;
+    let (wallet, wallet_share) = decode(wallet)?;
     ensure!(signer != wallet, "the two holders are one identifier");
-    let group = point::deserialize_compressed(&key.group_key)
+    let group = point::deserialize_compressed(group_key)
         .map_err(|e| anyhow::anyhow!("the group key: {e}"))?;
     let set = [signer.clone(), wallet.clone()];
     let interpolated = signer_share * lagrange_coeff_at_zero(&signer, &set)
@@ -779,7 +901,7 @@ mod tests {
     /// A real wallet key's record, and the tenant it names.
     fn wallet_record() -> ([u8; 16], TenantKeyRecord) {
         let (_, registered, _) = crate::signer::testing::enrol(&[7; 32], &[9; 16]);
-        let record = registered.key.record([0; SEALED_SHARE_LEN]);
+        let record = registered.key.record([0; SEALED_SHARE_LEN]).unwrap();
         (crate::tenant::tenant_of(&record.group_key), record)
     }
 
@@ -815,6 +937,73 @@ mod tests {
             loser.tenant(tenant).await.unwrap().unwrap().place,
             won.place
         );
+    }
+
+    /// A registered key's pair, and another added to it.
+    fn added_share() -> ([u8; 16], TenantKeyRecord, ShareRecord) {
+        use crate::signer::{shares, testing};
+        let (_, registered, wallet) = testing::enrol(&[7; 32], &[9; 16]);
+        let key = registered.key;
+        let (second, offset) = testing::second_share(&wallet, key.signer());
+        let added = shares::add(&key, &second.verifying_share, &offset).unwrap();
+        (
+            crate::tenant::tenant_of(&key.group_key()),
+            key.record([0; SEALED_SHARE_LEN]).unwrap(),
+            added.share_record([0; SEALED_SHARE_LEN]),
+        )
+    }
+
+    #[tokio::test]
+    async fn an_added_share_is_kept_beside_the_first() {
+        let r = roots();
+        let c = registry_on(r.clone(), 1, 4);
+        let (tenant, key, share) = added_share();
+        let id = share.wallet.identifier;
+        assert!(
+            c.add_share(tenant, share.clone()).await.is_err(),
+            "a tenant nobody registered"
+        );
+        c.absent.lock().unwrap().clear();
+        c.register(tenant, key.clone()).await.unwrap();
+        assert!(c.share(tenant, id).await.unwrap().is_none());
+        c.add_share(tenant, share.clone()).await.unwrap();
+
+        // The same pair again, sealed under another nonce: the first record stays.
+        let mut again = share.clone();
+        again.share = [1; SEALED_SHARE_LEN];
+        c.add_share(tenant, again).await.unwrap();
+
+        let fresh = registry_on(r, 2, 4);
+        assert_eq!(fresh.share(tenant, id).await.unwrap().unwrap(), share);
+        assert_eq!(fresh.tenant(tenant).await.unwrap().unwrap().key, key);
+    }
+
+    #[tokio::test]
+    async fn a_share_that_is_not_the_tenants_is_refused() {
+        let r = roots();
+        let c = registry_on(r.clone(), 1, 4);
+        let (tenant, key, share) = added_share();
+        let (_, _, stranger) = added_share();
+        c.register(tenant, key.clone()).await.unwrap();
+        assert!(c.add_share(tenant, stranger.clone()).await.is_err());
+
+        let mut mixed = share.clone();
+        mixed.signer = key.signer;
+        assert!(c.add_share(tenant, mixed).await.is_err(), "two pairs mixed");
+
+        // What a host writes under a name of its choosing is checked on the way back too.
+        let mut body = Vec::new();
+        ciborium::into_writer(&stranger, &mut body).unwrap();
+        c.write_once(&c.share_key(&tenant, &[3; 32]), body)
+            .await
+            .unwrap();
+        assert!(c.share(tenant, [3; 32]).await.is_err());
+        let mut body = Vec::new();
+        ciborium::into_writer(&share, &mut body).unwrap();
+        c.write_once(&c.share_key(&tenant, &[4; 32]), body)
+            .await
+            .unwrap();
+        assert!(c.share(tenant, [4; 32]).await.is_err(), "another's name");
     }
 
     /// A record names its tenant by its key, and its verifying shares must be shares of that

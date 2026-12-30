@@ -4,6 +4,7 @@
 
 use std::collections::BTreeMap;
 
+use k256::Scalar;
 use threshold::commitment::SigningPackage;
 use threshold::dkg::{self, Round1Package, Round1SecretPackage, Round2Package};
 use threshold::identifier::Identifier;
@@ -60,6 +61,12 @@ pub fn enrol(master: &[u8; 32], handle: &[u8; 16]) -> (Wallet, Registered, KeyPa
         .expect("respond");
     let registered = register(master, handle, &wallet.package, &to_runtime).expect("register");
     (wallet, registered, key)
+}
+
+/// The wallet's side of [`super::shares::add`]: a random second share, and the offset that makes it
+/// one of `wallet`'s key.
+pub fn second_share(wallet: &KeyPackage, signer: &Identifier) -> (KeyPackage, Scalar) {
+    enclave_auth::client::second_share(wallet, signer, &mut Rng).expect("a second share")
 }
 
 /// The wallet's half of a signing round, over the signer's commitments.
