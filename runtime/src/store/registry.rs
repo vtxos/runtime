@@ -138,7 +138,7 @@ pub struct Registry {
     clock: Arc<dyn TrustedClock>,
     /// Regions the disk holds, the cap on tenants.
     regions: u64,
-    /// This release: `sha256(pcr0 ‖ pcr16)`.
+    /// This release's id: [`crate::boot::Pair::vid`].
     vid: [u8; 32],
     version_keys: Arc<VersionKeys>,
     tenants: Mutex<HashMap<[u8; 16], TenantRecord>>,

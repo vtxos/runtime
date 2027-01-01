@@ -189,7 +189,8 @@ fn checked(pins: Pins) -> Result<net::Pins, VtxosError> {
             .unwrap_or_else(|| enclave_client_root().to_string())
             .into_bytes(),
         pcr0: decode(&pins.pcr0, "PCR0")?,
-        pcr16: decode(&pins.pcr16, "PCR16")?,
+        // One: an app refuses an enclave that runs more guests than it can pin.
+        guests: vec![decode(&pins.pcr16, "PCR16")?],
         max_age: Duration::from_secs(pins.max_age_secs),
     })
 }

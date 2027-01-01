@@ -19,6 +19,7 @@ say "WIT drift"
 "$REPO/scripts/build-guest.sh" http
 "$REPO/scripts/build-guest.sh" grpc
 "$REPO/scripts/build-guest.sh" signer
+"$REPO/scripts/build-guest.sh" notes
 
 # Built before the suites rather than between them: one of serve_auth's tests
 # drives this real binary as a subprocess instead of a stand-in, and skips
@@ -69,6 +70,12 @@ cargo test -p enclave-runtime --test serve_auth -- --include-ignored
 # `enclave:signer` is wired by hand, so a guest that imports it has to link.
 say "a guest that signs"
 cargo test -p enclave-runtime --test signer_guest -- --include-ignored
+
+# Several guests in one enclave: each in a register of its own, calling each
+# other for a signed-in user, woken with nobody there, and keeping data in the
+# KV store, each seen over real TLS.
+say "guests calling guests, and the KV store"
+cargo test -p enclave-runtime --test calls -- --include-ignored
 
 say "guest logging"
 cargo test -p enclave-runtime --test guest_logs -- --include-ignored

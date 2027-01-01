@@ -88,11 +88,12 @@ Three values, and none stands in for another:
 | | what it says | why it alone is not enough |
 |---|---|---|
 | `--pcr0` | the runtime image, measured by the hypervisor | the image no longer contains the guest |
-| `--pcr16` | your component, measured by the runtime before it could get a key | the runtime writes it, so a substituted *runtime* could claim your value |
+| `--guest-pcr`, or `--pcr16` | your component, measured by the runtime before it could get a key | the runtime writes it, so a substituted *runtime* could claim your value |
 | `--trust-root` | what the document chains to | says nothing about which enclave |
 
-Pass `--pcr0` and `--pcr16` together: PCR0 says the runtime that wrote PCR16 is
-yours, PCR16 says which application it loaded.
+Pass `--pcr0` and `--guest-pcr` together: PCR0 says the runtime that wrote PCR16
+is yours, PCR16 says which application it loaded. With
+[several guests](GUESTS.md), give a `--guest-pcr` for each.
 
 Do **not** pass `--allow-untrusted-root`. With it, verification accepts whatever
 root the document arrived with and reports it as self-signed, so a "pinned" root
@@ -108,7 +109,7 @@ which is the only way anything reaches the guest:
 target/release/wallet-client \
     --url https://127.0.0.1:8443 --state target/qemu-nitro/dev/alice.json \
     --trust-root target/qemu-nitro/dev/trust-root.der \
-    --pcr0 <printed> --pcr16 <printed> \
+    --pcr0 <printed> --guest-pcr <printed> \
     get --path /counter
 ```
 
@@ -128,7 +129,7 @@ where it identifies the enclave, before it sends anything secret.
 
 | flag | |
 |---|---|
-| `--guest COMPONENT.wasm` | the component to serve. Without one, the example in `examples/guest-http` is built |
+| `--guest COMPONENT.wasm` | the component to serve. Without one, the example in `examples/guest-http` is built. Give it once for every guest to run [several](GUESTS.md) |
 | `--port PORT` | host port forwarded to the enclave's `:443`. Default 8443 |
 | `--name NAME` | names this run's containers and its directory under `target/qemu-nitro`. It keeps runs apart on disk; only one can be up at a time, because MinIO's port and the enclave's vsock CID are fixed |
 | `--keep-store` | keep the store in `target/qemu-nitro/<name>-store` and resume it on the next start with that name — see [Restarting](#restarting) |

@@ -37,7 +37,7 @@ fn pins() -> Pins {
     Pins {
         trust_root: TRUST_ROOT.to_vec(),
         pcr0: hex::decode(PCR0).unwrap(),
-        pcr16: hex::decode(PCR16).unwrap(),
+        guests: vec![hex::decode(PCR16).unwrap()],
         max_age: Duration::from_secs(300),
     }
 }
@@ -88,9 +88,9 @@ fn another_image_is_refused() {
 /// The case PCR0 alone cannot catch: the right runtime serving a different component.
 #[test]
 fn another_guest_is_refused() {
-    let pins = Pins { pcr16: guest_pcr(b"some other component").to_vec(), ..pins() };
+    let pins = Pins { guests: vec![guest_pcr(b"some other component").to_vec()], ..pins() };
     let err = verify_connection(DOCUMENT, &pins, SERVED_LEAF, &nonce(), produced_at()).unwrap_err();
-    assert!(matches!(err, Error::PcrMismatch { index: 16, .. }), "{err}");
+    assert!(matches!(err, Error::UnpinnedGuest { index: 16, .. }), "{err}");
 }
 
 /// A document replayed onto a connection it was not made for — here, a certificate that is not

@@ -62,6 +62,7 @@ pub fn read_component(path: &Path) -> Result<Vec<u8>> {
 ///
 /// The pool is shared, deliberately: one disk, one anchor chain. What differs
 /// between two clients is only which of its directories each one is handed.
+#[derive(Clone)]
 pub struct GuestEnvironment {
     zfs: Arc<crate::store::zfs::Zfs>,
     clock: Arc<WallClockAdapter>,
@@ -98,6 +99,15 @@ impl GuestEnvironment {
             args: args.to_vec(),
             logs,
         })
+    }
+
+    /// The same, for another guest, which has an environment of its own.
+    pub(crate) fn with_env(&self, env: Vec<(String, String)>) -> Self {
+        GuestEnvironment {
+            env,
+            args: Vec::new(),
+            ..self.clone()
+        }
     }
 
     pub fn zfs(&self) -> &Arc<crate::store::zfs::Zfs> {

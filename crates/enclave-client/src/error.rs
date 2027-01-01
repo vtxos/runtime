@@ -18,6 +18,12 @@ pub enum Error {
     #[error("the document carries no PCR{0}")]
     PcrMissing(u32),
 
+    #[error("PCR{index} holds {got}, a guest that is not pinned")]
+    UnpinnedGuest { index: u32, got: String },
+
+    #[error("no PCR holds {expected}, a guest that is pinned")]
+    MissingGuest { expected: String },
+
     #[error("the document carries no nonce, so it cannot be shown to be fresh")]
     NonceMissing,
 
@@ -30,7 +36,7 @@ pub enum Error {
     #[error("the document is bound to certificate {bound}, but this connection was served {served}")]
     CertificateMismatch { bound: String, served: String },
 
-    #[error("the document's guest hash {guest} does not measure to its PCR16")]
+    #[error("the document's guest hash {guest} is of none of the guests it attests")]
     GuestMismatch { guest: String },
 
     #[error("the document is {age_secs}s old, over the {max_age_secs}s limit")]

@@ -29,6 +29,9 @@
 #      object it fetched into PCR16 and locked it; the attested PCR16 is the one
 #      the release build computed; and a substituted object boots an enclave
 #      that a client pinning the approved guest refuses.
+#   5. Two guests run in one enclave, each in a register of its own, and one
+#      calls the other. What that one keeps in the KV store is there for the
+#      next release of it, and a client refuses a guest it has not pinned.
 #
 # What this harness CANNOT prove, stated up front because it is easy to assume
 # otherwise. Every client here runs its full verification path — COSE ES384,
@@ -67,7 +70,7 @@ enclave_bring_up
 # ---------------------------------------------------------------------------
 # The assertions.
 # ---------------------------------------------------------------------------
-say "1/8  the guest is unreachable without a signed approval"
+say "1/9  the guest is unreachable without a signed approval"
 # The rule, at the front because everything after it depends on it holding:
 # nothing reaches the guest without a fresh approval, signed with the tenant's
 # wallet share, bound to that request. A guest call sends no nonce.
@@ -89,7 +92,7 @@ answer="$(curl -sk --max-time 20 -X POST -H 'content-type: application/json' \
     || fail "an options call with no nonce answered: $answer; it should be refused before routing"
 echo "an options call without a nonce refused: 400"
 
-say "2/8  a wallet registers and its signed requests reach the guest"
+say "2/9  a wallet registers and its signed requests reach the guest"
 # Registration is the wallet key's DKG, in two calls, and it ends with the
 # tenant's pool created under the key the two shares derive. Its first answer
 # is attested; the proof is kept for leg 3.
@@ -102,7 +105,7 @@ echo "counter: $first then $second"
 [[ "${second//[^0-9]/}" -eq $(( ${first//[^0-9]/} + 1 )) ]] \
     || fail "the counter did not advance ($first → $second); writes are not reaching the pool"
 
-say "2b/8 signed requests drive a real amount of filesystem work"
+say "2b/9 signed requests drive a real amount of filesystem work"
 # Two round trips to /counter prove the mount answers. They do not prove much
 # about the filesystem underneath it, which is the part with a Merkle block
 # store, encryption and a root record behind it.
@@ -136,7 +139,7 @@ for i in $(seq 1 "$FILES"); do
 done
 echo "$FILES files written, read, overwritten and re-read through the gate"
 
-say "3/8  the attestation binds this connection's certificate, runtime and guest"
+say "3/9  the attestation binds this connection's certificate, runtime and guest"
 # There is no attestation endpoint: a document rides on exactly two answers, in
 # `x-enclave-attestation` — the options calls, `register/options` and
 # `request/options`, which a client checks before it sends anything secret.
@@ -158,7 +161,7 @@ say "3/8  the attestation binds this connection's certificate, runtime and guest
 grep -q "binding    the attested certificate" "$RUNDIR/attest.log" \
     || fail "the document did not bind the certificate this connection was served"
 
-say "3b/8 a sign-in verifies the enclave before it trusts it"
+say "3b/9 a sign-in verifies the enclave before it trusts it"
 # The second: the answer to a sign-in's challenge. That is where a client
 # identifies the enclave and pins the certificate, before it signs or sends the
 # ECDH partial that opens its pool. The verify call's answer and guest responses
@@ -183,7 +186,7 @@ signed --dump-proof "$RUNDIR/proof" get --path /counter >/dev/null \
 grep -q "binding    the attested certificate" "$RUNDIR/attest-guest.log" \
     || fail "the document did not bind that connection's certificate"
 
-say "4/8  the attested PCR0 and PCR16 are the ones the builds produced"
+say "4/9  the attested PCR0 and PCR16 are the ones the builds produced"
 # `nitro-attest --pcr0 --guest` already enforced both, so reaching here means
 # they held. Printing them is what makes the claim checkable by eye rather than
 # taken on trust from an exit code.
@@ -193,9 +196,9 @@ echo "PCR16 release:  $EXPECTED_PCR16"
 echo "      attested: $(grep -oE '^PCR16 +[0-9a-f]+' "$RUNDIR/attest.log" | awk '{print $2}')"
 
 # ---------------------------------------------------------------------------
-# 5/8 — one instance per request, and one approval per interaction.
+# 5/9 — one instance per request, and one approval per interaction.
 # ---------------------------------------------------------------------------
-say "5/8  every request gets a fresh instance, and no two tenants share one"
+say "5/9  every request gets a fresh instance, and no two tenants share one"
 
 # `/memory` counts in the guest's linear memory and writes nowhere. What it
 # answers is the whole instance model in one number.
@@ -226,7 +229,7 @@ echo "alice reads: $a_sees / bob reads: $b_sees"
 [[ "$a_sees" == "alice" && "$b_sees" == "bob" ]] \
     || fail "one tenant read another's file (alice=$a_sees bob=$b_sees)"
 
-say "5b/8 an approval for one route does not authorize another"
+say "5b/9 an approval for one route does not authorize another"
 # The property the interaction token exists for. A token names the interaction
 # it was issued for — method, path and query — so spent on any other it is
 # refused, and what it carried never reaches the filesystem.
@@ -244,7 +247,7 @@ fi
 echo "a token moved to another route was refused: 401, and nothing was written"
 
 # ---------------------------------------------------------------------------
-# 5c/8 — guest output, in a real enclave.
+# 5c/9 — guest output, in a real enclave.
 # ---------------------------------------------------------------------------
 # The guest's stdout and stderr are no longer inherited: the runtime frames them
 # into lines and emits them as its own structured events. Unit tests prove the
@@ -253,7 +256,7 @@ echo "a token moved to another route was refused: 401, and nothing was written"
 #
 # What matters is that guest text arrives *marked as guest text*. It is chosen
 # by the guest, so it must never be mistakable for something the runtime said.
-say "5c/8 guest output reaches the console tagged as untrusted"
+say "5c/9 guest output reaches the console tagged as untrusted"
 signed get --path /log >/dev/null || fail "the guest refused to log"
 
 # Wait for the guest's *last* line, not its first.
@@ -315,7 +318,7 @@ echo "guest output arrived framed, tagged by stream, and marked as guest"
 
 
 # ---------------------------------------------------------------------------
-# 6/8 — work that outlives the interaction that asked for it.
+# 6/9 — work that outlives the interaction that asked for it.
 # ---------------------------------------------------------------------------
 # Everything above is request and response: a client signs, the guest answers,
 # and the approval is spent by the time the connection closes. Background work
@@ -328,7 +331,7 @@ echo "guest output arrived framed, tagged by stream, and marked as guest"
 # Worth proving in an enclave rather than only in-process: the scheduler runs
 # against the mounted filesystem and the per-tenant lock, and neither of those
 # is what a unit test exercises.
-say "6/8  work approved once runs later, without a second approval"
+say "6/9  work approved once runs later, without a second approval"
 
 # Enrolled first, or there is nobody to wake when the task finishes. This is an
 # ordinary signed interaction: enrolling is interactive-only, so it could not
@@ -370,7 +373,7 @@ result="$(jq -r '.result | implode' <<<"$record")"
     || fail "the task completed but produced \"$result\""
 echo "scheduled work ran for its owner alone, with no second approval signed"
 
-say "6b/8 the finished task woke its owner, and told AWS and Google nothing"
+say "6b/9 the finished task woke its owner, and told AWS and Google nothing"
 # The wake was raised inside `run-task`, by background work, with nobody signing
 # anything at that moment — and it left the enclave as a *data-only* message.
 #
@@ -414,13 +417,13 @@ keys="$(echo "$wake" | jq -r '.message.data | keys | join(",")')"
 echo "a data-only wake reached the enrolled device: category=task-done ref=e2e-job"
 
 # ---------------------------------------------------------------------------
-# 7/8 — the boot machine, across a restart.
+# 7/9 — the boot machine, across a restart.
 # ---------------------------------------------------------------------------
 # The first boot was this release's first: it minted the release's key. The
 # second has to open that key rather than mint another, and attach the tenant
 # it kept for background work (leg 6 scheduled a task) without anyone signing
 # in.
-say "7/8  a second boot opens its release's key and re-attaches what it kept"
+say "7/9  a second boot opens its release's key and re-attaches what it kept"
 
 # `docker logs -f` fills the console file asynchronously, so a single grep can
 # run before the line it is looking for has been written — the assertions above
@@ -455,8 +458,7 @@ done
 plain | grep -E "version established" | tail -1
 grep -q "mode=VersionResume" <(plain) \
     || fail "the second boot did not open its release's key — it minted another"
-grep -q "pcr16=$EXPECTED_PCR16" <(plain) \
-    || fail "the second boot did not measure the same guest"
+check_measured "$EXPECTED_PCR16"
 grep -q "resumed=1" <(plain) \
     || fail "the second boot did not re-attach the tenant it kept for background work"
 
@@ -469,7 +471,7 @@ echo "restart $second_version"
     || fail "the release id changed across a restart"
 
 # ---------------------------------------------------------------------------
-# 8/8 — a substituted guest.
+# 8/9 — a substituted guest.
 # ---------------------------------------------------------------------------
 # The parent controls the store the guest is fetched from, so it can replace the
 # object. What it cannot do is make the replacement look like the approved
@@ -484,9 +486,9 @@ echo "restart $second_version"
 # will not accept an unsigned document, so this enclave boots and serves. On
 # hardware, under a policy pinning the approved PCR16, the same substitution
 # gets no key and reads nothing.
-say "8/8  a substituted guest is a new release, opens no tenant, and is refused by a pinned client"
+say "8/9  a substituted guest is a new release, opens no tenant, and is refused by a pinned client"
 docker rm -f "$PREFIX-qemu-resume" >/dev/null 2>&1 || true
-upload_guest substitute.wasm
+upload_guests substitute.wasm
 sleep 2
 
 CONSOLE="$RUNDIR/console-substitute.log"
@@ -494,8 +496,7 @@ boot_enclave "$PREFIX-qemu-substitute" "$CONSOLE"
 wait_for_serving
 enclave_trust_root
 
-grep -q "pcr16=$SUBSTITUTE_PCR16" <(plain) \
-    || fail "the enclave did not measure the object it fetched into PCR16"
+check_measured "$SUBSTITUTE_PCR16"
 grep -q "mode=VersionGenesis" <(plain) \
     || fail "a guest never booted here before was not a new release"
 grep -q "resumed=0" <(plain) \
@@ -510,9 +511,9 @@ if signed --dump-proof "$RUNDIR/proof-substitute" get --path /counter \
         > "$RUNDIR/attest-substitute.log" 2>&1; then
     fail "a client pinning the approved guest signed in to an enclave running another"
 fi
-grep -q "PCR16 mismatch" "$RUNDIR/attest-substitute.log" \
+grep -q "PCR16 holds $SUBSTITUTE_PCR16, a guest that is not pinned" "$RUNDIR/attest-substitute.log" \
     || fail "the client refused, but not on PCR16: $(tail -1 "$RUNDIR/attest-substitute.log")"
-echo "a client pinning the approved guest refused before sending its key: PCR16 mismatch"
+echo "a client pinning the approved guest refused before sending its key: PCR16 holds another"
 
 # And it is not hiding what it runs: the document it answered with verifies
 # against the substitute. The enclave attests the guest it fetched, whichever
@@ -528,6 +529,74 @@ echo "a client pinning the approved guest refused before sending its key: PCR16 
 echo "it attests the substitute it is running: PCR16 $SUBSTITUTE_PCR16"
 
 docker rm -f "$PREFIX-qemu-substitute" >/dev/null 2>&1 || true
+
+# ---------------------------------------------------------------------------
+# 9/9 — two guests in one enclave.
+# ---------------------------------------------------------------------------
+# The approved guest again, and beside it one that other guests call, which
+# keeps its data in the KV store. Then the same with the next version of that
+# one: another file under the same guest id, so another release, which still
+# finds what the last one wrote, with nobody migrating anything.
+say "9/9  two guests, one calling the other, and the next version of it"
+if [[ -n "$BUNDLE" ]]; then
+    echo "left out: a bundle carries no second guest, and this machine builds none"
+else
+    "$REPO/scripts/build-guest.sh" notes >/dev/null 2>&1 || fail "guest-notes did not build"
+    for version in 1 2; do
+        install -m 0644 "$REPO/examples/guest-notes/target/wasm32-wasip2/release/guest-notes.wasm" \
+            "$RUNDIR/guests/notes-$version.wasm"
+        python3 "$REPO/tests/qemu/guest-env.py" "$RUNDIR/guests/notes-$version.wasm" \
+            AEGIRA_GUEST_ID=notes "NOTES_VERSION=$version"
+    done
+
+    # Boot with these guests, and have clients pin exactly them.
+    run_guests() {
+        upload_guests "$@"
+        mapfile -t GUEST_PCRS < <(guest_pcrs "$@")
+        sleep 2
+        CONSOLE="$RUNDIR/console-$name.log"
+        boot_enclave "$PREFIX-qemu-$name" "$CONSOLE"
+        wait_for_serving
+        check_measured "${GUEST_PCRS[@]}"
+        enclave_trust_root
+        wait_for_https || fail "the enclave running $* never answered HTTPS"
+    }
+    # A client with these pins does not sign in.
+    refused() {
+        local pinned=("$@") before=("${GUEST_PCRS[@]}") said
+        GUEST_PCRS=("${pinned[@]}")
+        enclave_trust_root
+        said="$(signed get --path /counter 2>&1)" \
+            && fail "a client signed in to an enclave running a guest it had not pinned"
+        [[ "$said" == *"a guest that is not pinned"* ]] \
+            || fail "the client refused, but not for the guest it had not pinned: $said"
+        GUEST_PCRS=("${before[@]}")
+        enclave_trust_root
+    }
+
+    name=two-guests
+    run_guests guest.wasm notes-1.wasm
+    plain | grep "guest measured into PCR"
+    refused "$EXPECTED_PCR16"
+    signed post --path /call/notes/write --body "from alice" >/dev/null \
+        || fail "the guest users reach could not call the other"
+    [[ "$(signed post --path /call/notes/read)" == "from alice" ]] \
+        || fail "the guest that was called did not keep what it was given"
+    other="$(signed2 post --path /call/notes/read)" || fail "the second tenant's call was not answered"
+    [[ -z "$other" ]] || fail "a second tenant's call read the first tenant's note: $other"
+    echo "a client pinning only the guest it talks to refused; with both pinned, one called the other"
+
+    first_pcrs=("${GUEST_PCRS[@]}")
+    docker rm -f "$PREFIX-qemu-$name" >/dev/null 2>&1 || true
+    name=next-version
+    run_guests guest.wasm notes-2.wasm
+    grep -q "mode=VersionGenesis" <(plain) || fail "another version of a guest was not a new release"
+    refused "${first_pcrs[@]}"
+    [[ "$(signed post --path /call/notes/read)" == "from alice" ]] \
+        || fail "the next version of a guest did not find what the last one kept"
+    echo "the next version is another release, and found the data of the last one"
+    docker rm -f "$PREFIX-qemu-$name" >/dev/null 2>&1 || true
+fi
 
 cat <<EOF
 
@@ -554,6 +623,8 @@ cat <<EOF
   a release minted its key once, and a restart opened it and re-attached its tenant
   a substituted guest was measured, booted as a new release with no tenant
     attached, and a client pinning the approved guest refused it
+  two guests ran in registers of their own, one called the other for the user
+    who had signed, and its next version found its data in the KV store
 
 Guest logging is proven only as far as the console, in leg 5c. The enclave can
 also ship guest output to CloudWatch, and nothing here exercises that: this

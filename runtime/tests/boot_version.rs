@@ -17,7 +17,7 @@ use enclave_runtime::tenant::TenantKey;
 use enclave_runtime::{
     AttachError, Disk, MasterKeySource, MountConfig, Release, SealedKey, StaticKey,
 };
-use nitro_nsm::{AttestationRequest, Nsm, Pcr, PCR_ZERO};
+use nitro_nsm::{AttestationRequest, Nsm, Pcr, PCR_GUEST, PCR_ZERO};
 
 const GUEST_A: &[u8] = b"guest component A";
 const GUEST_B: &[u8] = b"guest component B";
@@ -58,7 +58,8 @@ impl TestNsm {
     /// runtime does before it boots.
     fn running(pcr0: u8, guest: &[u8]) -> Arc<dyn Nsm> {
         let nsm = Self::unmeasured(pcr0);
-        enclave_runtime::measure_guest(nsm.as_ref(), guest).expect("measuring the guest");
+        enclave_runtime::measure_guest(nsm.as_ref(), PCR_GUEST, guest)
+            .expect("measuring the guest");
         nsm
     }
 }
@@ -183,7 +184,7 @@ fn config() -> MountConfig {
 fn vid(pcr0: u8, guest: &[u8]) -> [u8; 32] {
     Pair {
         pcr0: [pcr0; 48],
-        pcr16: nitro_attestation::guest_pcr(guest),
+        guests: vec![nitro_attestation::guest_pcr(guest)],
     }
     .vid()
 }

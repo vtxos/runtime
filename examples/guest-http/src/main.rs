@@ -30,6 +30,9 @@ use wstd::http::{Body, Error, Request, Response, StatusCode};
 mod bindings {
     wit_bindgen::generate!({ path: "wit", world: "app", generate_all });
 }
+use bindings::enclave::calls::caller;
+use bindings::wasi::keyvalue::store as keyvalue;
+
 struct Background;
 impl bindings::Guest for Background {
     fn run_task(task_id: String, payload: Vec<u8>) -> Result<Vec<u8>, String> {
@@ -67,6 +70,11 @@ impl bindings::Guest for Background {
             // leg 6b of the QEMU harness.
             if bindings::enclave::notify::notify::register_device(&"z".repeat(64)).is_ok() {
                 return Err("background invocation enrolled a device".into());
+            }
+            // A guest calls another for a user who signed in, and nobody has.
+            match caller::call("notes", "whoami", b"") {
+                Err(caller::Error::Refused(why)) if why.contains("signed-in user") => {}
+                other => return Err(format!("background invocation called a guest: {other:?}")),
             }
         }
         let temp = format!("{path}.tmp");
@@ -179,10 +187,12 @@ async fn main(mut req: Request<Body>) -> Result<Response<Body>, Error> {
         ("POST", "/devices") => {
             let body = req.body_mut().bytes_contents().await?;
             let token = String::from_utf8_lossy(&body);
-            Ok(match bindings::enclave::notify::notify::register_device(token.trim()) {
-                Ok(()) => text(StatusCode::OK, "enrolled".to_string()),
-                Err(e) => text(StatusCode::BAD_REQUEST, e),
-            })
+            Ok(
+                match bindings::enclave::notify::notify::register_device(token.trim()) {
+                    Ok(()) => text(StatusCode::OK, "enrolled".to_string()),
+                    Err(e) => text(StatusCode::BAD_REQUEST, e),
+                },
+            )
         }
         // A count, never the tokens: one is a capability to wake that device
         // from anywhere, and the runtime does not hand them back.
@@ -193,11 +203,47 @@ async fn main(mut req: Request<Body>) -> Result<Response<Body>, Error> {
         ("DELETE", "/devices") => {
             let body = req.body_mut().bytes_contents().await?;
             let token = String::from_utf8_lossy(&body);
-            Ok(match bindings::enclave::notify::notify::forget_device(token.trim()) {
-                Ok(()) => text(StatusCode::OK, "forgotten".to_string()),
-                Err(e) => text(StatusCode::BAD_REQUEST, e),
+            Ok(
+                match bindings::enclave::notify::notify::forget_device(token.trim()) {
+                    Ok(()) => text(StatusCode::OK, "forgotten".to_string()),
+                    Err(e) => text(StatusCode::BAD_REQUEST, e),
+                },
+            )
+        }
+        // Another guest, called for whoever signed this request.
+        ("POST", p) if p.starts_with("/call/") => {
+            let (guest_id, method) = p["/call/".len()..].split_once('/').unwrap_or_default();
+            let request = req.body_mut().bytes_contents().await?;
+            Ok(match caller::call(guest_id, method, &request) {
+                Ok(answer) => Response::builder()
+                    .status(StatusCode::OK)
+                    .body(answer.into())
+                    .expect("response is well formed"),
+                Err(caller::Error::Refused(why)) => text(StatusCode::CONFLICT, why),
+                Err(caller::Error::Unknown(why)) => text(StatusCode::BAD_GATEWAY, why),
             })
         }
+        // This user's keys in the KV store. `/kv/` lists them all, a page at a time.
+        (_, p) if p.starts_with("/kv/") => {
+            let value = req.body_mut().bytes_contents().await?;
+            Ok(
+                match key_value(method.as_str(), &p["/kv/".len()..], &value) {
+                    Ok(Some(found)) => Response::builder()
+                        .status(StatusCode::OK)
+                        .body(found.into())
+                        .expect("response is well formed"),
+                    Ok(None) => text(StatusCode::NOT_FOUND, "no such key\n".to_string()),
+                    Err(e) => text(StatusCode::BAD_GATEWAY, format!("{e:?}")),
+                },
+            )
+        }
+        ("GET", p) if p.starts_with("/kv-open/") => Ok(text(
+            StatusCode::OK,
+            match keyvalue::open(&p["/kv-open/".len()..]) {
+                Ok(_) => "opened".to_string(),
+                Err(e) => format!("{e:?}"),
+            },
+        )),
         ("GET", "/env") => Ok(text(StatusCode::OK, environment())),
         // Known spans, events and metrics, for the runtime's telemetry tests: a span with a
         // field and an event, a child opened inside it, a free-standing event that must land on
@@ -245,8 +291,14 @@ async fn main(mut req: Request<Body>) -> Result<Response<Body>, Error> {
         ("GET", p) if p.starts_with("/stat/") => {
             let target = &p["/stat/".len()..];
             match fs::metadata(target) {
-                Ok(m) => Ok(text(StatusCode::OK, format!("stat {target}: {} bytes\n", m.len()))),
-                Err(e) => Ok(text(StatusCode::NOT_FOUND, format!("refused {target}: {e}\n"))),
+                Ok(m) => Ok(text(
+                    StatusCode::OK,
+                    format!("stat {target}: {} bytes\n", m.len()),
+                )),
+                Err(e) => Ok(text(
+                    StatusCode::NOT_FOUND,
+                    format!("refused {target}: {e}\n"),
+                )),
             }
         }
         // Known values on both streams, for the runtime's guest-logging
@@ -435,6 +487,28 @@ fn telemetry() -> String {
     metrics::gauge_set("queue-depth", 3.0, Unit::Count, &[]);
     metrics::histogram_record("latency", 12.5, Unit::Milliseconds, &route);
     "reported\n".to_string()
+}
+
+fn key_value(method: &str, key: &str, value: &[u8]) -> Result<Option<Vec<u8>>, keyvalue::Error> {
+    let bucket = keyvalue::open("default")?;
+    match (method, key) {
+        ("GET", "") => {
+            let (mut keys, mut cursor) = (Vec::new(), None);
+            loop {
+                let page = bucket.list_keys(cursor.as_deref())?;
+                keys.extend(page.keys);
+                cursor = page.cursor;
+                if cursor.is_none() {
+                    return Ok(Some(keys.join("\n").into_bytes()));
+                }
+            }
+        }
+        ("GET", _) => bucket.get(key),
+        ("HEAD", _) => Ok(bucket.exists(key)?.then(Vec::new)),
+        ("PUT", _) => bucket.set(key, value).map(|()| Some(Vec::new())),
+        ("DELETE", _) => bucket.delete(key).map(|()| Some(Vec::new())),
+        _ => Err(keyvalue::Error::Other(format!("no {method} here"))),
+    }
 }
 
 fn environment() -> String {

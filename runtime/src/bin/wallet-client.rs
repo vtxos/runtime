@@ -90,21 +90,23 @@ struct Cli {
     #[arg(long)]
     pcr0: Option<String>,
 
-    /// Required PCR16, hex. Pins which guest the runtime is running.
+    /// What a guest measures to, hex: once for every guest the enclave runs,
+    /// in any order. An enclave running another one is refused.
     ///
-    /// The runtime extends this register with the guest's hash and locks it
-    /// before it can obtain a key, so it is the measurement that says which
-    /// application holds your data. It says that only beside `--pcr0`, because
-    /// the runtime is what writes it. Required — or `--guest` — unless
-    /// `--unsigned-emulator`.
-    #[arg(long)]
-    pcr16: Option<String>,
+    /// The runtime extends a register with each guest's hash, PCR16 for the
+    /// only one, and locks it before it can obtain a key, so these are the
+    /// measurements that say which applications hold your data. They say that
+    /// only beside `--pcr0`, because the runtime is what writes them. Required
+    /// — or `--guest` — unless `--unsigned-emulator`.
+    #[arg(long = "guest-pcr", visible_alias = "pcr16", value_name = "PCR")]
+    guest_pcrs: Vec<String>,
 
-    /// The guest component itself. Computes the PCR16 to require, and checks
-    /// the document's second hash as well.
+    /// The component of the guest that answers. Requires what it measures to,
+    /// and checks the document's second hash as well.
     ///
-    /// Never a substitute for `--pcr0`, for the same reason `--pcr16` is not:
-    /// both halves of what it checks are written by the runtime being attested.
+    /// Never a substitute for `--pcr0`, for the same reason `--guest-pcr` is
+    /// not: both halves of what it checks are written by the runtime being
+    /// attested.
     #[arg(long)]
     guest: Option<PathBuf>,
 
@@ -623,9 +625,7 @@ fn connection_proof(
     }
     // Missing from the document is a refusal, not a skipped check: a runtime
     // that never locked the register attests no guest at all.
-    if let Some(pcr16) = &trust.pcr16 {
-        expectations = expectations.pcr(nitro_attestation::PCR_GUEST, pcr16.clone());
-    }
+    expectations = expectations.guests(trust.guests.clone());
     if let Some(guest) = &trust.guest {
         expectations.user_data =
             Some(nitro_attestation::AttestationHashes::new(presented, guest).serialize());
@@ -647,9 +647,9 @@ struct TrustConfig {
     unsigned_emulator: bool,
     max_age: std::time::Duration,
     pcr0: Option<Vec<u8>>,
-    /// The guest register to require, from `--pcr16` or computed from
-    /// `--guest`.
-    pcr16: Option<Vec<u8>>,
+    /// What every guest has to measure to, from `--guest-pcr` and computed
+    /// from `--guest`.
+    guests: Vec<Vec<u8>>,
     guest: Option<Vec<u8>>,
 }
 
@@ -662,7 +662,7 @@ impl TrustConfig {
         // **Two measurements close that, and neither stands in for the other.**
         // PCR0 is measured by the hypervisor from the image and locked, so no
         // software inside the enclave can choose it — but the image no longer
-        // contains the guest. PCR16 is the guest, extended and locked by the
+        // contains a guest. PCR16 is the guest, extended and locked by the
         // runtime before it could obtain a key — but because the runtime writes
         // it, an enclave running an attacker's runtime can claim your guest's
         // value while running nothing of the kind. PCR0 says the runtime that
@@ -680,38 +680,29 @@ impl TrustConfig {
             }
             None => None,
         };
-        let measured = guest
-            .as_deref()
-            .map(|component| nitro_attestation::guest_pcr(component).to_vec());
-        let pcr16 = match (&cli.pcr16, measured) {
-            (Some(pinned), measured) => {
-                let pinned = hex::decode(pinned.trim()).context("--pcr16 is not hex")?;
-                if let Some(measured) = measured {
-                    anyhow::ensure!(
-                        measured == pinned,
-                        "--pcr16 and --guest name different guests: the component measures \
-                         to {}",
-                        hex::encode(&measured)
-                    );
-                }
-                Some(pinned)
+        let pinned = cli.guest_pcrs.iter().map(|pcr| hex::decode(pcr.trim()));
+        let pinned: std::result::Result<Vec<_>, _> = pinned.collect();
+        let mut guests = pinned.context("--guest-pcr is not hex")?;
+        if let Some(component) = &guest {
+            let measured = nitro_attestation::guest_pcr(component).to_vec();
+            if !guests.contains(&measured) {
+                guests.push(measured);
             }
-            (None, measured) => measured,
-        };
+        }
 
         if !cli.unsigned_emulator {
             if cli.pcr0.is_none() {
                 bail!(
                     "refusing to talk to an unidentified enclave: pass --pcr0, which is the \
                      measurement the hypervisor takes of the image and the only one an \
-                     attacker's own enclave cannot claim. --guest and --pcr16 are required \
+                     attacker's own enclave cannot claim. --guest and --guest-pcr are required \
                      alongside it, not instead of it: the runtime being attested is what \
                      writes them. Against QEMU, pass --unsigned-emulator."
                 );
             }
-            if pcr16.is_none() {
+            if guests.is_empty() {
                 bail!(
-                    "refusing to talk to an enclave whose guest is unidentified: pass --pcr16, \
+                    "refusing to talk to an enclave whose guest is unidentified: pass --guest-pcr, \
                      or --guest with the component itself. PCR0 measures the runtime image, \
                      and the guest is not in it — the runtime loads it at boot, measures it \
                      into PCR16 and locks that register before it can obtain a key. PCR16 is \
@@ -733,7 +724,7 @@ impl TrustConfig {
                 Some(hex) => Some(hex::decode(hex.trim()).context("--pcr0 is not hex")?),
                 None => None,
             },
-            pcr16,
+            guests,
             guest,
         })
     }
@@ -852,7 +843,7 @@ mod tests {
             unsigned_emulator: false,
             max_age: std::time::Duration::from_secs(300),
             pcr0: None,
-            pcr16: None,
+            guests: vec![],
             guest: None,
         }
     }
@@ -1118,7 +1109,7 @@ mod tests {
             &"cd".repeat(48),
         ]))
         .expect("both measurements were not accepted");
-        assert_eq!(trust.pcr16, Some(vec![0xcd; 48]));
+        assert_eq!(trust.guests, [[0xcd; 48]]);
     }
 
     /// The component itself is the usual way to supply PCR16, and it becomes
@@ -1135,27 +1126,33 @@ mod tests {
         let _ = std::fs::remove_file(&path);
 
         let trust = trust.expect("a guest file was not accepted");
-        assert_eq!(
-            trust.pcr16,
-            Some(nitro_attestation::guest_pcr(GUEST).to_vec())
-        );
+        assert_eq!(trust.guests, [nitro_attestation::guest_pcr(GUEST)]);
         assert_eq!(trust.guest.as_deref(), Some(GUEST));
     }
 
+    /// `--guest-pcr` and `--guest` may name one guest, which is then pinned
+    /// once. Two that they name are two that have to be running.
     #[test]
-    fn a_pcr16_and_a_guest_file_that_disagree_are_refused() {
-        let path = guest_file("disagreeing", GUEST);
-        let cli = cli_with(&[
-            "--pcr0",
-            &"ab".repeat(48),
-            "--pcr16",
-            &"00".repeat(48),
-            "--guest",
-            path.to_str().unwrap(),
-        ]);
-        let text = refusal(&cli);
+    fn a_guest_pcr_and_a_guest_file_each_pin_a_guest() {
+        let chain = TestChain::new().expect("chain");
+        let (cert, nonce) = (b"the-leaf", [5u8; 20]);
+        let head = head_for(&chain, cert, &nonce);
+        let path = guest_file("beside", GUEST);
+        let pinned = |pcr: &[u8]| {
+            let pcr = hex::encode(pcr);
+            let file = path.to_str().unwrap();
+            let cli = cli_with(&["--unsigned-emulator", "--guest-pcr", &pcr, "--guest", file]);
+            TrustConfig::from(&cli).unwrap().guests
+        };
+        let same = pinned(&nitro_attestation::guest_pcr(GUEST));
+        let another = pinned(&[0; 48]);
         let _ = std::fs::remove_file(&path);
-        assert!(text.contains("different guests"), "{text}");
+
+        let mut trust = trust(&chain);
+        trust.guests = same;
+        connection_proof(&head, &nonce, cert, &trust).expect("one guest, named twice");
+        trust.guests = another;
+        connection_proof(&head, &nonce, cert, &trust).expect_err("only one of two is running");
     }
 
     /// **Another guest**, behind the right runtime.
@@ -1166,10 +1163,10 @@ mod tests {
         let nonce = [6u8; 20];
         let mut trust = trust(&chain);
         trust.pcr0 = Some(vec![0x5a; 48]);
-        trust.pcr16 = Some(nitro_attestation::guest_pcr(b"the approved guest").to_vec());
+        trust.guests = vec![nitro_attestation::guest_pcr(b"the approved guest").to_vec()];
         let err = connection_proof(&head_for(&chain, cert, &nonce), &nonce, cert, &trust)
             .expect_err("a document for another guest was accepted");
-        assert!(format!("{err:#}").contains("PCR16 mismatch"), "{err:#}");
+        assert!(format!("{err:#}").contains("PCR16 holds"), "{err:#}");
     }
 
     /// **No guest at all.** A runtime that never locked the register attests
@@ -1181,11 +1178,42 @@ mod tests {
         let cert = b"the-leaf";
         let nonce = [7u8; 20];
         let mut trust = trust(&chain);
-        trust.pcr16 = Some(nitro_attestation::guest_pcr(GUEST).to_vec());
+        trust.guests = vec![nitro_attestation::guest_pcr(GUEST).to_vec()];
         let head = head_with(&chain, cert, &nonce, [(0u32, vec![0x5a; 48])].into());
         let err = connection_proof(&head, &nonce, cert, &trust)
             .expect_err("a document with no guest register was accepted");
-        assert!(format!("{err:#}").contains("no PCR16"), "{err:#}");
+        assert!(format!("{err:#}").contains("no PCR holds"), "{err:#}");
+    }
+
+    /// **A guest beside the pinned one.** It can read what the pinned guest
+    /// hands it, so a client that did not approve it refuses the enclave.
+    #[test]
+    fn every_guest_has_to_be_pinned() {
+        let chain = TestChain::new().expect("chain");
+        let cert = b"the-leaf";
+        let nonce = [9u8; 20];
+        let another = nitro_attestation::guest_pcr(b"another guest").to_vec();
+        let mut pcrs = registers();
+        pcrs.insert(17, another.clone());
+        let head = head_with(&chain, cert, &nonce, pcrs);
+
+        let mut trust = trust(&chain);
+        let one = nitro_attestation::guest_pcr(GUEST).to_vec();
+        trust.guests = vec![one.clone()];
+        let err = connection_proof(&head, &nonce, cert, &trust)
+            .expect_err("a guest nobody pinned was accepted");
+        assert!(format!("{err:#}").contains("PCR17"), "{err:#}");
+
+        let (one, another) = (hex::encode(one), hex::encode(another));
+        let flags = [
+            "--unsigned-emulator",
+            "--guest-pcr",
+            &another,
+            "--pcr16",
+            &one,
+        ];
+        trust.guests = TrustConfig::from(&cli_with(&flags)).unwrap().guests;
+        connection_proof(&head, &nonce, cert, &trust).expect("both are pinned");
     }
 
     #[test]
@@ -1195,7 +1223,7 @@ mod tests {
         let nonce = [8u8; 20];
         let mut trust = trust(&chain);
         trust.pcr0 = Some(vec![0x5a; 48]);
-        trust.pcr16 = Some(nitro_attestation::guest_pcr(GUEST).to_vec());
+        trust.guests = vec![nitro_attestation::guest_pcr(GUEST).to_vec()];
         trust.guest = Some(GUEST.to_vec());
         connection_proof(&head_for(&chain, cert, &nonce), &nonce, cert, &trust)
             .expect("the pinned runtime and guest were refused");
@@ -1208,7 +1236,7 @@ mod tests {
             TrustConfig::from(&cli_with(&["--unsigned-emulator"])).expect("the emulator exception");
         assert!(trust.unsigned_emulator);
         assert!(
-            trust.pcr0.is_none() && trust.pcr16.is_none(),
+            trust.pcr0.is_none() && trust.guests.is_empty(),
             "the exception should not invent a measurement"
         );
     }

@@ -19,15 +19,23 @@
   #
   #   <name>-roots                    the Object-Locked roots bucket, made
   #                                   before the deployment and kept after it
+  #   <name>-kv                       the KV store's bucket, with `kv`: a plain
+  #                                   one the role may read, write, delete from
+  #                                   and list
   #   KMS keys tagged enclave-name    each release's key, which the enclave
   #                                   creates at its first boot; the role may
   #                                   create keys with that tag
   #   /<name>/master-key/…            each release's sealed master secret (SSM),
-  #                                   under its id, sha256(pcr0 ‖ pcr16)
+  #                                   under its id, sha256(pcr0 ‖ pcr16), with
+  #                                   PCR17 and on after those when there are
+  #                                   more guests
   #   /<name>/operator-master-ciphertext
   #                                   the operator's master as KMS ciphertext
   #                                   (SSM), under a key that releases it only
-  #                                   to approved PCR0 and PCR16 pairs
+  #                                   to approved PCR0 and PCR16 pairs, and
+  #                                   PCR17 and on with more guests: a policy
+  #                                   that leaves one out lets the host swap
+  #                                   that guest's file (docs/GUESTS.md)
   #   /<name>/guest                   the guest output log group
   #   <name>                          the guest metrics namespace
   #   <name>-tasks, <name>-scheduler  the background tasks' table, queue and
@@ -55,7 +63,8 @@
   # Optional, and none here: secrets handed to the guest as environment
   # variables, `{ NAME = "<sha256 of its value>"; }`. Each is KMS ciphertext
   # at `/<name>/guest-secret/<NAME>` in SSM, read at boot and taken only if it
-  # hashes to what is named (`ENCLAVE_GUEST_SECRETS`).
+  # hashes to what is named (`ENCLAVE_GUEST_SECRETS`). `"<guest id>/<NAME>"`
+  # is for the guest with that id, and no other is handed it.
   # guestSecrets = { };
 
   region = "us-east-1";
@@ -93,15 +102,22 @@
   # background tasks, and a testing one (the e2e's) holds them in memory.
   tasks = false;
 
+  # `wasi:keyvalue` for any guest, in the `<name>-kv` bucket. Values are
+  # encrypted here, so the host reads none, but it can delete one or put an
+  # older one back: keep what that would hurt in a guest's files. Off unless a
+  # deployment says so; the e2e's bucket is made by `tests/qemu/lib.sh`.
+  kv = true;
+
   # The AWS End User Messaging Push application wake signals go through, or ""
   # for none. Its FCM channel holds the Firebase credential, so the image
   # carries no secret: the runtime signs as the instance's role. The e2e's
   # goes to a stub on the host instead.
   pushAppId = "e2e";
 
-  # The guest is not here. The runtime fetches it from `guest/guest.wasm` in
-  # the roots bucket and measures it into PCR16 before it asks KMS for a key,
-  # so changing the guest is an upload and a new key, not a new image. Its own
-  # settings travel inside its file (`tests/qemu/guest-env.py`) and are
-  # measured with it.
+  # The guests are not here. The runtime fetches every `.wasm` file from
+  # `guest/` in the roots bucket and measures each into a register of its own,
+  # PCR16 and on, before it asks KMS for a key, so changing a guest is an
+  # upload and a new key, not a new image. A guest's own settings travel inside
+  # its file (`tests/qemu/guest-env.py`) and are measured with it
+  # (docs/GUESTS.md).
 }

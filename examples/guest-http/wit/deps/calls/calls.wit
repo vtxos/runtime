@@ -1,0 +1,44 @@
+package enclave:calls@0.1.0;
+
+/// Calling another guest of the same enclave by its guest id: the `AEGIRA_GUEST_ID` among the
+/// settings in its file.
+///
+/// The runtime says whose call it is: the user who signed in and whose request is being served. A
+/// guest that is called can call others, and those calls are for the same user. An anonymous
+/// request, a background task and a `tick` have no user, and their calls are refused.
+interface caller {
+    variant error {
+        /// No, and nothing was done: there is no such guest, it was too busy to be asked, or it
+        /// was asked and said no.
+        refused(string),
+        /// The guest stopped before it answered, and what it was asked may have been done or not.
+        /// Ask again, with a message it can tell it has seen.
+        unknown(string),
+    }
+
+    /// What the guest `guest-id` answers to `method`. The message and the answer are whatever
+    /// bytes the two guests agree on, at most 4 MiB each.
+    call: func(guest-id: string, method: string, request: list<u8>) -> result<list<u8>, error>;
+}
+
+/// A guest that other guests call. Each run has an instance of its own, and 15 seconds. They
+/// happen one at a time, in order of arrival, and one that has begun goes on when its caller has
+/// gone.
+///
+/// It may send `wasi:http`. The user's files and their wallet's key stay with the guest that
+/// serves their request.
+world callee {
+    import caller;
+    /// Where it keeps its data: `open("default")`. Nobody else's keys are in there.
+    import wasi:keyvalue/store@0.2.0-draft2;
+    include enclave:telemetry/observed@0.1.0;
+
+    /// Answer one call. `user` is the runtime's word for whose it is: 32 hex digits, the same for
+    /// one wallet every time. An error becomes the caller's `refused`, so return one only when
+    /// nothing was done. A guest that cannot tell traps, which the caller sees as `unknown`.
+    export handle: func(user: string, method: string, request: list<u8>) -> result<list<u8>, string>;
+
+    /// Called when the enclave starts serving and every minute after that, with nobody signed in.
+    /// An error is logged, and the next one comes all the same.
+    export tick: func() -> result<_, string>;
+}

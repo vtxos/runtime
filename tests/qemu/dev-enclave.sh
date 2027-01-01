@@ -38,6 +38,7 @@
 set -euo pipefail
 
 GUEST_WASM=""
+OTHER_GUESTS=()
 PREFIX="${PREFIX:-dev}"
 HTTPS_PORT="${HTTPS_PORT:-8443}"
 GUEST_ENV=""
@@ -50,7 +51,7 @@ BUNDLE=""
 
 usage() {
     cat >&2 <<EOF
-usage: ${0##*/} [--guest COMPONENT.wasm] [--port PORT] [--name NAME]
+usage: ${0##*/} [--guest COMPONENT.wasm]... [--port PORT] [--name NAME]
                      [--keep-store [--fresh]]
                      [--guest-env NAME=VALUE]...
                      [--push-app-id ID]
@@ -58,7 +59,8 @@ usage: ${0##*/} [--guest COMPONENT.wasm] [--port PORT] [--name NAME]
                      [--pack DIR | --prebuilt DIR]
 
   --guest   a wasm component to serve. Without one, the example guest in
-            examples/guest-http is built and used.
+            examples/guest-http is built and used. Repeatable: the others run
+            beside it (docs/GUESTS.md).
   --port    host port forwarded to the enclave's :443. Default $HTTPS_PORT.
   --name    names this run's containers and its directory under
             target/qemu-nitro. Default $PREFIX. It keeps runs apart on disk;
@@ -72,7 +74,7 @@ usage: ${0##*/} [--guest COMPONENT.wasm] [--port PORT] [--name NAME]
             pins.
   --fresh   with --keep-store, discard the kept store first.
   --guest-env NAME=VALUE
-            a setting for the guest, e.g. ASP_URL=http://192.168.127.254:7070.
+            a setting for the one guest, e.g. ASP_URL=http://192.168.127.254:7070.
             Repeatable. Written into the guest file before it is uploaded, so it
             is measured into PCR16 with the guest's code, not baked into the
             image: it can be given with --prebuilt.
@@ -117,7 +119,13 @@ need() { [[ -n "${2:-}" ]] || { echo "$1 needs a value" >&2; usage; }; }
 
 while [[ $# -gt 0 ]]; do
     case "$1" in
-        --guest) need "$1" "${2:-}"; GUEST_WASM="$2"; shift 2 ;;
+        --guest) need "$1" "${2:-}"
+            # An absolute path, resolved before lib.sh changes anything: the component is named
+            # relative to wherever the caller ran this from, which is very unlikely to be this
+            # directory.
+            guest="$(readlink -e "$2")" || { echo "no such component: $2" >&2; exit 1; }
+            if [[ -z "$GUEST_WASM" ]]; then GUEST_WASM="$guest"; else OTHER_GUESTS+=("$guest"); fi
+            shift 2 ;;
         --port)  need "$1" "${2:-}"; HTTPS_PORT="$2"; shift 2 ;;
         --name)  need "$1" "${2:-}"; PREFIX="$2";     shift 2 ;;
         --keep-store) KEEP_STORE=1; shift ;;
@@ -139,14 +147,6 @@ done
 [[ "$HTTPS_PORT" =~ ^[0-9]+$ ]] && (( HTTPS_PORT > 0 && HTTPS_PORT < 65536 )) \
     || { echo "--port must be a port number" >&2; exit 1; }
 
-# An absolute path, resolved before lib.sh changes anything: the component is
-# named relative to wherever the caller ran this from, which is very unlikely to
-# be this directory.
-if [[ -n "$GUEST_WASM" ]]; then
-    GUEST_WASM="$(readlink -f "$GUEST_WASM")" \
-        || { echo "no such component: $GUEST_WASM" >&2; exit 1; }
-fi
-
 # Each ends up inside a Nix expression or the guest's file, so it is held to exactly the shapes it
 # can take.
 IFS=, read -ra guest_env <<<"$GUEST_ENV"
@@ -156,6 +156,8 @@ for kv in "${guest_env[@]}"; do
     [[ "$kv" != ENCLAVE_* && "$kv" != AWS_* ]] \
         || { echo "--guest-env $kv: ENCLAVE_ and AWS_ variables are withheld from guests" >&2; exit 1; }
 done
+[[ -z "$GUEST_ENV" || ${#OTHER_GUESTS[@]} -eq 0 ]] \
+    || { echo "--guest-env configures the one guest: write several guests' settings with tests/qemu/guest-env.py" >&2; exit 1; }
 [[ -z "$PUSH_APP_ID" || "$PUSH_APP_ID" =~ ^[0-9a-f]{32}$ ]] \
     || { echo "--push-app-id must be an application id: 32 hex characters" >&2; exit 1; }
 [[ "$QEMU_MEMORY" =~ ^[1-9][0-9]*[MG]$ ]] || { echo "--memory must be like 1536M or 3G" >&2; exit 1; }
@@ -221,6 +223,8 @@ else
 enclave boots into genesis rather than resuming. --keep-store keeps it."
 fi
 
+guest_pins="$(printf ' --guest-pcr %s' "${GUEST_PCRS[@]}")"
+
 if [[ -n "$PUSH_APP_ID" ]]; then
     wakes="push application $PUSH_APP_ID"
 else
@@ -234,13 +238,13 @@ cat <<EOF
   url      https://127.0.0.1:$HTTPS_PORT
   egress   the public internet, and this host on every port but the runtime's own
 
-What a client has to pin. All three, and none of them stands in for another:
-PCR0 is the image, taken by the hypervisor and unforgeable from inside; PCR16 is
-your component, measured by the runtime before it could obtain a key; the trust
-root is what the documents chain to.
+What a client has to pin. All of it, and none of it stands in for another: PCR0
+is the image, taken by the hypervisor and unforgeable from inside; PCR16 is your
+component, measured by the runtime before it could obtain a key, and with more
+guests there is a value for each; the trust root is what the documents chain to.
 
   --pcr0        $EXPECTED_PCR0
-  --pcr16       $EXPECTED_PCR16
+$(printf '  --guest-pcr   %s\n' "${GUEST_PCRS[@]}")
   --trust-root  $TRUST_ROOT
 
 The certificate is self-signed: the enclave made it at boot, and makes a new one
@@ -254,7 +258,7 @@ share for each request, which is the only way anything reaches the guest:
   $WALLET \\
       --url https://127.0.0.1:$HTTPS_PORT --state $RUNDIR/alice.json \\
       --trust-root $TRUST_ROOT \\
-      --pcr0 $EXPECTED_PCR0 --pcr16 $EXPECTED_PCR16 \\
+      --pcr0 $EXPECTED_PCR0$guest_pins \\
       get --path /counter
 
 The path /counter is one the example guest serves; against your own component,
@@ -267,7 +271,7 @@ Or verify the attestation the registration above was answered with, on its own:
       --peer-certificate $RUNDIR/proof/certificate.der \\
       --nonce \$(cat $RUNDIR/proof/nonce.hex) \\
       --trust-root $TRUST_ROOT \\
-      --pcr0 $EXPECTED_PCR0 --pcr16 $EXPECTED_PCR16
+      --pcr0 $EXPECTED_PCR0$guest_pins
 
 Console:  $CONSOLE
 Store:    http://127.0.0.1:9000  (minioadmin/minioadmin, bucket $ROOTS_BUCKET)

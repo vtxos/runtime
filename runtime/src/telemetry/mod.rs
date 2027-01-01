@@ -150,6 +150,8 @@ pub enum Invocation {
     Request,
     /// A background task run.
     Task,
+    /// A run of a guest that is called: for the tenant, or its `tick`, for none.
+    Call,
 }
 
 impl Invocation {
@@ -157,6 +159,7 @@ impl Invocation {
         match self {
             Invocation::Request => "request",
             Invocation::Task => "task",
+            Invocation::Call => "call",
         }
     }
 }

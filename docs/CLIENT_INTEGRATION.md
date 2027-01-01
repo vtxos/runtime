@@ -388,7 +388,9 @@ Given the document bytes from `x-enclave-attestation`:
 3. **PCR0**, against the value the image build published.
 4. **PCR16**, against the value your component measures to. `nitro-attest
    --measure <component>.wasm` prints it, and the runtime computes it the same
-   way.
+   way. An enclave with [several guests](GUESTS.md#which-register) has one in
+   each register from PCR16 on. Pin what every one of them measures to, as a
+   set, and refuse a document whose registers 16 to 31 hold anything else.
 5. **`user_data` binds this connection.** 68 bytes, two sha2-256 multihashes:
 
    ```
@@ -459,7 +461,8 @@ is exactly the right shape. The changes are:
    `register/options` and `request/options`, not a GET endpoint.
 2. **Add a trust-root parameter.** Default to the AWS Nitro root, and allow an
    override. This is the only thing that differs between dev and production.
-3. **Add PCR16** to what is pinned, alongside PCR0.
+3. **Add PCR16** to what is pinned, alongside PCR0, and refuse a document that
+   carries a PCR17 to PCR31 you did not pin.
 4. **Replace the `user_data` parser** with the multihash layout above, and
    actually compare against the served certificate. That means the HTTP layer
    has to hand the peer certificate down to the verifier, and to the code that

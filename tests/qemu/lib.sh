@@ -26,6 +26,7 @@
 #   HTTPS_PORT    host port gvproxy forwards to the enclave's :443. Default 8443.
 #   GUEST_WASM    a component to serve instead of the one Nix builds. This is
 #                 what makes the emulator useful to somebody else's guest.
+#   OTHER_GUESTS  an array: the files of the guests that run beside it.
 #   WITH_SUBSTITUTE  also stage a second, altered guest, for a caller that
 #                 wants to show what happens when the object is replaced.
 #   TIMEOUT       seconds for each wait. Default 240.
@@ -41,12 +42,13 @@
 # What it gets back, after `enclave_bring_up`:
 #
 #   EXPECTED_PCR0 / EXPECTED_PCR16   what the builds said the measurements are
+#   GUEST_PCRS                       what clients pin: a value for each guest
 #   TRUST_ROOT                       DER the enclave's documents chain to
 #   ATTEST / WALLET                  client binaries, built here
 #   WALLET_ARGS                      the trust flags the wallet client needs
 #   signed / signed2                 two identities, each with its own wallet
-#   CONSOLE, RUNDIR, plain, fail, say, nonce, boot_enclave, upload_guest,
-#   wait_for_serving, wait_for_https
+#   CONSOLE, RUNDIR, plain, fail, say, nonce, boot_enclave, upload_guests,
+#   guest_pcrs, wait_for_serving, wait_for_https
 # ---------------------------------------------------------------------------
 
 REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)"
@@ -72,6 +74,7 @@ IMAGE="${QEMU_IMAGE:-enclave-qemu-nitro:latest}"
 TIMEOUT="${TIMEOUT:-240}"
 QEMU_MEMORY="${QEMU_MEMORY:-3G}"
 STORE_BIND="${STORE_BIND:-}"
+[[ -v OTHER_GUESTS ]] || OTHER_GUESTS=()
 PUSH_APP_ID="${PUSH_APP_ID:-}"
 PACK_DIR="${PACK_DIR:-}"
 
@@ -91,6 +94,7 @@ LABEL="enclave-harness=$PREFIX"
 # the enclave does not look in, and the enclave would fail at boot with
 # "connecting to the roots bucket: not found".
 ROOTS_BUCKET=e2e-roots
+KV_BUCKET=e2e-kv
 
 say() { printf '\n== %s ==\n' "$*"; }
 
@@ -318,6 +322,14 @@ enclave_build_guest() {
         echo "guest settings: ${settings[*]%%=*}"
     fi
 
+    STAGED=(guest.wasm)
+    local other
+    for other in "${OTHER_GUESTS[@]}"; do
+        install -m 0644 "$other" "$RUNDIR/guests/other-${#STAGED[@]}.wasm"
+        STAGED+=("other-${#STAGED[@]}.wasm")
+        echo "guest $other ($(du -h "$other" | cut -f1))"
+    done
+
     if [[ -n "${WITH_SUBSTITUTE:-}" ]]; then
         # A second guest differing from the first only by an appended custom
         # section: a valid component with a different hash, which is all a
@@ -370,6 +382,12 @@ enclave_build_clients() {
     [[ -x "$WALLET" ]] || { echo "wallet-client did not build" >&2; exit 1; }
 }
 
+# What an enclave running these staged guests attests, a line for each.
+guest_pcrs() {
+    ( cd "$RUNDIR/guests" && "$ATTEST" --measure "$@" ) \
+        | jq -r 'del(.sha256) | to_entries[].value'
+}
+
 # The altered guest run-e2e.sh's leg 8 boots, measured with whichever verifier the run has — the
 # one just built, or the bundle's. It used to be measured only on the build path, so the
 # runtime's own e2e could not run against a pack: leg 8 read a variable nothing had set.
@@ -418,19 +436,29 @@ enclave_start_store() {
     # until both copies had to agree with nothing making them agree.
     MINIO_LABEL="$LABEL" MINIO_BIND="$STORE_BIND" "$REPO/scripts/minio-up.sh" \
         "$PREFIX-minio" 9000 "$ROOTS_BUCKET" $data_dir
-    upload_guest guest.wasm
-    echo "MinIO ready with $ROOTS_BUCKET, and the guest at $ROOTS_BUCKET/guest/guest.wasm"
+    store "mc mb --ignore-existing m/$KV_BUCKET" \
+        || { echo "could not create $KV_BUCKET" >&2; exit 1; }
+    upload_guests "${STAGED[@]}"
+    echo "MinIO ready with $ROOTS_BUCKET and $KV_BUCKET, and in $ROOTS_BUCKET/guest: ${STAGED[*]}"
 }
 
-# Where every image looks: `guest/guest.wasm` in the roots bucket.
-upload_guest() {
+# The guests the next boot finds: these staged files, and no others. Every
+# image takes the `.wasm` files in `guest/` of the roots bucket.
+upload_guests() {
+    store "mc rm --recursive --force m/$ROOTS_BUCKET/guest/ 2>/dev/null
+        cd /guests && mc cp $* m/$ROOTS_BUCKET/guest/" \
+        || { echo "could not upload $* to the store" >&2; exit 1; }
+}
+
+# MinIO's own client on the store, which it calls `m`. The staged guests are in
+# /guests.
+store() {
     local image
     image="$("$REPO/scripts/minio-image.sh")"
     docker run --rm --network host --label "$LABEL" -v "$RUNDIR/guests:/guests:ro" \
         --entrypoint sh "$image" -c "
         mc alias set m http://127.0.0.1:9000 minioadmin minioadmin >/dev/null
-        mc cp /guests/$1 m/$ROOTS_BUCKET/guest/guest.wasm >/dev/null" >/dev/null \
-        || { echo "could not upload $1 to the store" >&2; exit 1; }
+        $1" >/dev/null
 }
 
 # ---------------------------------------------------------------------------
@@ -688,8 +716,19 @@ enclave_trust_root() {
     # whatever root a document arrived with and reports it as self-signed, so a
     # "pinned" root pins nothing. Without it the presented root must equal this
     # one — the same comparison a client makes against AWS's — and passing
-    # --pcr0 and --pcr16 becomes mandatory.
-    WALLET_ARGS=(--trust-root "$TRUST_ROOT" --pcr0 "$EXPECTED_PCR0" --pcr16 "$EXPECTED_PCR16")
+    # --pcr0 and a --guest-pcr for every guest becomes mandatory.
+    local pcr
+    WALLET_ARGS=(--trust-root "$TRUST_ROOT" --pcr0 "$EXPECTED_PCR0")
+    for pcr in "${GUEST_PCRS[@]}"; do WALLET_ARGS+=(--guest-pcr "$pcr"); done
+}
+
+# The enclave says it measured these guests, each by what it measures to.
+check_measured() {
+    local pcr
+    for pcr in "$@"; do
+        grep -qE "guest measured into PCR[0-9]+ and locked.* pcr=$pcr" <(plain) \
+            || fail "the enclave did not report measuring a guest that measures to $pcr"
+    done
 }
 
 # The enclave serves the certificate it made at boot as soon as its listener is
@@ -731,6 +770,7 @@ enclave_bring_up() {
     enclave_build_image
     enclave_build_guest
     enclave_build_clients
+    mapfile -t GUEST_PCRS < <(guest_pcrs "${STAGED[@]}")
 
     enclave_start_store
     enclave_start_parent
@@ -741,12 +781,11 @@ enclave_bring_up() {
 
     say "waiting for the enclave to come up"
     wait_for_serving
-    plain | grep -E "enclave networking is up|guest measured into PCR16|zfs pool|serving +addr=" | tail -4
+    plain | grep -E "enclave networking is up|guest measured into PCR|zfs pool|serving +addr=" | tail -4
 
     # Measured before anything asked for a key, and measured as the build said
     # it would be.
-    grep -q "pcr16=$EXPECTED_PCR16" <(plain) \
-        || fail "the enclave did not report measuring the expected guest into PCR16"
+    check_measured "${GUEST_PCRS[@]}"
 
     enclave_trust_root
 

@@ -9,7 +9,7 @@
 //!   mount   config          ──▶ roots bucket     anchors, boot records, guest
 //!   boot    receipt + key   ──▶ Arc<Zfs>         genesis, resume or refusal
 //!   zfs     parent's disk   ──▶ /tenants, /runtime   anchored after each write
-//!   guest   object or file  ──▶ PCR16, locked    before any key is asked for
+//!   guest   objects         ──▶ PCR16…31, locked before any key is asked for
 //!   net     vsock + tap     ──▶ a network        gvforwarder against gvproxy
 //!   env     guest file      ──▶ Vec<(K, V)>      its settings section, measured
 //!   linker  wasmtime-wasi   ──▶ Linker<State>    all of WASI, plus our own
@@ -23,11 +23,13 @@
 
 pub mod auth;
 pub mod boot;
+pub mod calls;
 pub mod clock;
 pub mod env;
 pub mod flag;
 pub mod guest;
 pub mod keys;
+pub mod keyvalue;
 pub mod linker;
 pub mod net;
 pub mod notify;
@@ -50,13 +52,16 @@ pub use auth::{
 pub use boot::{boot, BootConfig, BootMode, Booted, Pair};
 pub use clock::{open_clock, ClockSource, HostClock, PtpClock, TrustedClock, DEFAULT_PTP_DEVICE};
 pub use flag::parse_bool_flag;
-pub use guest::{fetch_guest, measure_guest, GuestSource, MAX_GUEST_BYTES};
+pub use guest::{
+    for_users, load_guests, measure_guest, measure_guests, Guest, GUEST_ID_SETTING, GUEST_PREFIX,
+    MAX_GUEST_BYTES,
+};
 #[cfg(any(test, feature = "testing"))]
 pub use keys::StaticKey;
 pub use keys::{
-    open_key_source, open_operator_master, parse_guest_secrets, read_guest_secrets, GuestSecret,
-    KeyPointer, KmsAttestedKey, KmsKeyConfig, MasterKeyConfig, MasterKeySource,
-    MasterKeySourceKind, OperatorMaster, SealedKey,
+    check_guest_secrets, open_key_source, open_operator_master, parse_guest_secrets,
+    read_guest_secrets, GuestSecret, KeyPointer, KmsAttestedKey, KmsKeyConfig, MasterKeyConfig,
+    MasterKeySource, MasterKeySourceKind, OperatorMaster, SealedKey,
 };
 pub use linker::build_linker;
 pub use net::{bring_up, Network, NetworkConfig, NetworkMode, DEFAULT_GVFORWARDER};

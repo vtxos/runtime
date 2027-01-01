@@ -37,14 +37,21 @@
 //! register before it can obtain a key. So `--pcr0` says which runtime,
 //! `--guest` or `--pcr16` says which application, and neither says both.
 //!
+//! An enclave with several guests has one in each register from PCR16 on, in
+//! the order of their hashes. Pin every one of them, in any order, with a
+//! `--guest-pcr` each: a document that lists another guest is refused.
+//!
 //! ```console
 //! $ nitro-attest --measure ./guest.wasm
 //! {"sha256": "…", "PCR16": "…"}
+//! $ nitro-attest --measure ./operator.wasm ./settlement.wasm
+//! {"sha256": "…", "PCR16": "…"}
+//! {"sha256": "…", "PCR17": "…"}
 //! ```
 //!
-//! prints the PCR16 to pin for a component, computed by the same function this
-//! tool verifies with — so the value in a key policy and the value a client
-//! checks cannot disagree.
+//! prints what an enclave running these guests attests, a line for each
+//! register, computed by the same function this tool verifies with — so the
+//! value in a key policy and the value a client checks cannot disagree.
 
 use std::io::{Read, Write};
 use std::net::TcpStream;
@@ -97,23 +104,35 @@ struct Cli {
     #[arg(long, required_unless_present_any = ["measure", "unsigned_emulator"])]
     pcr0: Option<String>,
 
-    /// Required PCR16, hex. Pins which guest component the runtime measured
-    /// before it could obtain a key. `--guest` computes it from the component.
-    /// Required for verification unless `--guest` or `--unsigned-emulator`.
-    #[arg(long, required_unless_present_any = ["measure", "guest", "unsigned_emulator"])]
-    pcr16: Option<String>,
+    /// What a guest measures to, hex: once for every guest the enclave runs,
+    /// in any order. Pins what the runtime measured before it could obtain a
+    /// key. `--guest` computes it from the component. Required for
+    /// verification unless `--guest` or `--unsigned-emulator`.
+    #[arg(
+        long = "guest-pcr",
+        visible_alias = "pcr16",
+        value_name = "PCR",
+        required_unless_present_any = ["measure", "guest", "unsigned_emulator"]
+    )]
+    guest_pcrs: Vec<String>,
 
-    /// Guest component to check against: the PCR16 it measures to, and the
-    /// document's second hash.
+    /// The component of the guest that answers: what it measures to has to be
+    /// in the document, and its hash has to be the document's second.
     #[arg(long)]
     guest: Option<std::path::PathBuf>,
 
-    /// Print the PCR16 an enclave serving this component attests, and exit.
+    /// Print the registers an enclave running these guests attests, PCR16
+    /// onward, and exit.
     ///
-    /// That is the value a KMS key policy pins beside PCR0, and the value a
-    /// client pins with `--pcr16`.
-    #[arg(long, value_name = "COMPONENT", conflicts_with_all = ["url", "document"])]
-    measure: Option<std::path::PathBuf>,
+    /// Those are the values a KMS key policy pins beside PCR0, and the values
+    /// a client pins with `--guest-pcr`.
+    #[arg(
+        long,
+        value_name = "COMPONENT",
+        num_args = 1..,
+        conflicts_with_all = ["url", "document"]
+    )]
+    measure: Vec<std::path::PathBuf>,
 
     /// Trust root, PEM or DER. Defaults to the embedded AWS Nitro root.
     #[arg(long)]
@@ -189,9 +208,22 @@ mod cli_tests {
         }
     }
 
+    /// A guest named twice, by its file and by what it measures to, is one pin.
+    #[test]
+    fn every_guest_named_is_pinned_once() {
+        let pcr = |guest: &[u8]| nitro_attestation::guest_pcr(guest).to_vec();
+        let named = [hex::encode(pcr(b"one")), hex::encode(pcr(b"two"))];
+        let both = [pcr(b"one"), pcr(b"two")];
+        assert_eq!(pinned_guests(&named, None).unwrap(), both);
+        assert_eq!(pinned_guests(&named, Some(b"two")).unwrap(), both);
+        assert_eq!(pinned_guests(&named[..1], Some(b"two")).unwrap(), both);
+        assert!(pinned_guests(&["not hex".into()], None).is_err());
+    }
+
     #[test]
     fn measurement_and_explicit_emulator_mode_need_no_pins() {
-        Cli::try_parse_from(["nitro-attest", "--measure", "guest.wasm"]).unwrap();
+        let measured = ["nitro-attest", "--measure", "guest.wasm", "another.wasm"];
+        assert_eq!(Cli::try_parse_from(measured).unwrap().measure.len(), 2);
         Cli::try_parse_from([
             "nitro-attest",
             "--url",
@@ -205,14 +237,22 @@ mod cli_tests {
 fn run() -> Result<()> {
     let cli = Cli::parse();
 
-    if let Some(path) = &cli.measure {
-        let component =
-            std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
-        println!(
-            "{{\"sha256\": \"{}\", \"PCR16\": \"{}\"}}",
-            hex::encode(nitro_attestation::sha256(&component)),
-            hex::encode(nitro_attestation::guest_pcr(&component))
-        );
+    if !cli.measure.is_empty() {
+        let mut hashes = Vec::new();
+        for path in &cli.measure {
+            let component =
+                std::fs::read(path).with_context(|| format!("reading {}", path.display()))?;
+            hashes.push(nitro_attestation::sha256(&component));
+        }
+        // The runtime's rule (`guest::measure_guests`): the lowest hash first.
+        hashes.sort();
+        for (index, hash) in (nitro_attestation::PCR_GUEST..).zip(&hashes) {
+            println!(
+                "{{\"sha256\": \"{}\", \"PCR{index}\": \"{}\"}}",
+                hex::encode(hash),
+                hex::encode(nitro_attestation::pcr_after_one_extend(hash))
+            );
+        }
         return Ok(());
     }
 
@@ -244,7 +284,7 @@ fn run() -> Result<()> {
         }
         None => None,
     };
-    let pcr16 = expected_guest_register(cli.pcr16.as_deref(), guest.as_deref())?;
+    let guests = pinned_guests(&cli.guest_pcrs, guest.as_deref())?;
 
     let trust_root = match &cli.trust_root {
         Some(path) => std::fs::read(path).with_context(|| format!("reading {}", path.display()))?,
@@ -290,9 +330,7 @@ fn run() -> Result<()> {
     if let Some(pcr0) = &cli.pcr0 {
         expectations = expectations.pcr0(hex::decode(pcr0.trim()).context("--pcr0 is not hex")?);
     }
-    if let Some(pcr16) = pcr16 {
-        expectations = expectations.pcr(nitro_attestation::PCR_GUEST, pcr16);
-    }
+    expectations = expectations.guests(guests);
     verified.expect(&expectations, now)?;
 
     let document = &verified.document;
@@ -301,13 +339,14 @@ fn run() -> Result<()> {
         "PCR0       {}",
         document.pcr0_hex().unwrap_or_else(|| "(absent)".into())
     );
-    println!(
-        "PCR16      {}",
-        document
-            .pcr(nitro_attestation::PCR_GUEST)
-            .map(hex::encode)
-            .unwrap_or_else(|| "(absent: no guest was measured)".into())
-    );
+    let registers = nitro_attestation::PCR_GUEST..=nitro_attestation::PCR_GUEST_LAST;
+    let mut guests = document.pcrs.range(registers).peekable();
+    if guests.peek().is_none() {
+        println!("PCR16      (absent: no guest was measured)");
+    }
+    for (index, value) in guests {
+        println!("PCR{index}      {}", hex::encode(value));
+    }
     println!("timestamp  {:?}", document.timestamp());
     match verified.trust {
         // Which root, not just that there was one. `ChainVerified` means the
@@ -337,26 +376,18 @@ fn run() -> Result<()> {
     Ok(())
 }
 
-/// The PCR16 to require: from `--pcr16`, from `--guest`, or from both when they
-/// name the same guest.
-fn expected_guest_register(
-    pinned: Option<&str>,
-    component: Option<&[u8]>,
-) -> Result<Option<Vec<u8>>> {
-    let measured = component.map(|c| nitro_attestation::guest_pcr(c).to_vec());
-    let Some(pinned) = pinned else {
-        return Ok(measured);
-    };
-    let pinned = hex::decode(pinned.trim()).context("--pcr16 is not hex")?;
-    if let Some(measured) = measured {
-        if measured != pinned {
-            bail!(
-                "--pcr16 and --guest name different guests: the component measures to {}",
-                hex::encode(&measured)
-            );
+/// What the enclave's guests have to measure to, no more and no fewer: each
+/// `--guest-pcr`, and the component `--guest` names.
+fn pinned_guests(pcrs: &[String], component: Option<&[u8]>) -> Result<Vec<Vec<u8>>> {
+    let pinned: Result<Vec<_>, _> = pcrs.iter().map(|pcr| hex::decode(pcr.trim())).collect();
+    let mut pinned = pinned.context("--guest-pcr is not hex")?;
+    if let Some(component) = component {
+        let measured = nitro_attestation::guest_pcr(component).to_vec();
+        if !pinned.contains(&measured) {
+            pinned.push(measured);
         }
     }
-    Ok(Some(pinned))
+    Ok(pinned)
 }
 
 /// The step that ties the TLS session to the attested code.

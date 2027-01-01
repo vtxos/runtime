@@ -12,6 +12,8 @@
 //! impl enclave_wit::Guest for Guest { /* run_task */ }
 //! enclave_wit::export!(Guest);
 //! ```
+//!
+//! A guest that other guests call has another world, whose bindings are in [`callee`].
 
 pub use bindings::*;
 
@@ -20,10 +22,29 @@ pub use bindings::*;
 pub mod bindings {
     wit_bindgen::generate!({
         // Dependencies first: each package resolves against the ones already read.
-        path: ["tasks", "notify", "signer", "telemetry", "rpc", "guest"],
+        path: [
+            "tasks", "notify", "signer", "telemetry", "rpc", "keyvalue", "calls", "guest",
+        ],
         world: "enclave:guest/guest",
         generate_all,
         pub_export_macro: true,
         default_bindings_module: "enclave_wit::bindings",
+    });
+}
+
+/// The bindings of a guest that other guests call: the world `enclave:calls/callee`.
+///
+/// ```ignore
+/// struct Settlement;
+/// impl enclave_wit::callee::Guest for Settlement { /* handle, tick */ }
+/// enclave_wit::callee::export!(Settlement);
+/// ```
+pub mod callee {
+    wit_bindgen::generate!({
+        path: ["telemetry", "keyvalue", "calls"],
+        world: "enclave:calls/callee",
+        generate_all,
+        pub_export_macro: true,
+        default_bindings_module: "enclave_wit::callee",
     });
 }

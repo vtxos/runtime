@@ -48,11 +48,14 @@
 
 use std::net::SocketAddr;
 use std::sync::Arc;
+use std::time::Duration;
 
 use anyhow::{Context, Result};
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::auth::client::{Client, Registering};
+use crate::guest::Guest;
+use crate::store::backend::Backend;
 
 mod cosign;
 mod nsm;
@@ -103,6 +106,10 @@ pub struct EnclaveBuilder {
     background_tasks: bool,
     notify: bool,
     telemetry: crate::telemetry::Telemetry,
+    guests: Vec<Guest>,
+    tick_every: Option<Duration>,
+    key_value: Option<Arc<dyn Backend>>,
+    request_timeout: Duration,
 }
 
 impl EnclaveBuilder {
@@ -131,6 +138,31 @@ impl EnclaveBuilder {
         self
     }
 
+    /// Run another guest in the same enclave.
+    pub fn guest(mut self, guest: Guest) -> Self {
+        self.guests.push(guest);
+        self
+    }
+
+    /// Have a guest's `tick` come this often, instead of every minute.
+    pub fn tick_every(mut self, every: Duration) -> Self {
+        self.tick_every = Some(every);
+        self
+    }
+
+    /// Keep what guests put in the KV store in `bucket`. Another enclave started on the same one
+    /// reads it, as the next release would: the harness's operator master is always the same.
+    pub fn key_value(mut self, bucket: Arc<dyn Backend>) -> Self {
+        self.key_value = Some(bucket);
+        self
+    }
+
+    /// How long a request has to produce its response head. 30 seconds unless told.
+    pub fn request_timeout(mut self, timeout: Duration) -> Self {
+        self.request_timeout = timeout;
+        self
+    }
+
     pub async fn start(self) -> Result<Enclave> {
         Enclave::start(self).await
     }
@@ -140,8 +172,10 @@ impl EnclaveBuilder {
 pub struct Enclave {
     addr: SocketAddr,
     nsm: Arc<SigningNsm>,
-    guest: Vec<u8>,
+    /// What each guest measured to, PCR16 onward.
+    guests: Vec<[u8; 48]>,
     push: Option<Arc<stub::Push>>,
+    server: tokio::task::JoinHandle<Result<()>>,
     /// The SHA-256 of the certificate it serves: what a client's signatures bind.
     certificate: [u8; 32],
 }
@@ -153,6 +187,10 @@ impl Enclave {
             background_tasks: false,
             notify: false,
             telemetry: Default::default(),
+            guests: Vec::new(),
+            tick_every: None,
+            key_value: None,
+            request_timeout: Duration::from_secs(30),
         }
     }
 
@@ -169,7 +207,12 @@ impl Enclave {
         let nsm = Arc::new(SigningNsm::new()?);
         // As `main` does, before anything could attest: the documents this
         // enclave produces carry PCR16 because the guest was measured into it.
-        crate::measure_guest(nsm.as_ref(), &builder.guest).context("measuring the guest")?;
+        let mut guests = builder.guests;
+        guests.push(Guest::new(builder.guest)?);
+        let guests = crate::measure_guests(nsm.as_ref(), guests).context("measuring the guests")?;
+        let measured = |guest: &Guest| nitro_attestation::guest_pcr(&guest.component);
+        let measured = guests.iter().map(measured).collect();
+        let (guest, others) = crate::for_users(guests)?;
         let entropy: Arc<dyn nitro_nsm::Nsm> = nsm.clone();
 
         let keys = Arc::new(crate::signer::Keys::new(
@@ -194,9 +237,9 @@ impl Enclave {
         // which is what a harness wants. Production drains it explicitly.
         let (logs, _collector) = crate::telemetry::logs::start(Arc::new(crate::TracingLogSink));
         // As the binary does it: what the guest file carries is the guest's environment.
-        let env = crate::env::from_guest(&builder.guest)?;
-        let guest_env = GuestEnvironment::new(fs, Arc::new(HostClock), entropy, &env, &[], logs)
-            .context("building the guest environment")?;
+        let guest_env =
+            GuestEnvironment::new(fs, Arc::new(HostClock), entropy, &guest.env, &[], logs)
+                .context("building the guest environment")?;
 
         let push = if builder.notify {
             Some(stub::Push::start().await?)
@@ -214,11 +257,11 @@ impl Enclave {
         let addr = listener.local_addr()?;
         drop(listener);
 
-        let bytes = builder.guest.clone();
         let attestation: Arc<dyn nitro_nsm::Nsm> = nsm.clone();
-        tokio::spawn(async move {
-            let _ = crate::serve_component(
-                &bytes,
+        let defaults = ServeConfig::default();
+        let server = tokio::spawn(async move {
+            crate::serve_component(
+                &guest.component,
                 guest_env,
                 ServeConfig {
                     notify,
@@ -227,28 +270,45 @@ impl Enclave {
                     addr,
                     certificate: Some(Arc::new(tls)),
                     attestation: Some(attestation),
-                    request_timeout: std::time::Duration::from_secs(30),
+                    request_timeout: builder.request_timeout,
                     max_interaction: std::time::Duration::from_secs(300),
                     tenancy: Some(Arc::new(Tenancy::new(PoolLimits::default()))),
                     authentication: Some((auth, gate)),
+                    guests: others,
+                    tick_every: builder.tick_every.unwrap_or(defaults.tick_every),
+                    key_value: builder.key_value,
                 },
             )
-            .await;
+            .await
         });
 
-        for _ in 0..400 {
+        // Long enough for a debug build to compile the guests while other tests do the same. A
+        // server that failed says so at once.
+        for _ in 0..2400 {
             if tokio::net::TcpStream::connect(addr).await.is_ok() {
                 return Ok(Enclave {
                     addr,
                     nsm,
-                    guest: builder.guest,
+                    guests: measured,
                     push,
+                    server,
                     certificate,
                 });
+            }
+            if server.is_finished() {
+                server.await??;
+                anyhow::bail!("the enclave stopped before it served")
             }
             tokio::time::sleep(std::time::Duration::from_millis(25)).await;
         }
         anyhow::bail!("the harness never came up on {addr}")
+    }
+
+    /// Stop serving, as an enclave that is terminated does. Without this it serves until the test
+    /// ends.
+    pub async fn stop(self) {
+        self.server.abort();
+        let _ = self.server.await;
     }
 
     pub fn addr(&self) -> SocketAddr {
@@ -272,9 +332,14 @@ impl Enclave {
         PCR0
     }
 
-    /// What the guest measured to, as a key policy would pin it.
+    /// What the guest measured to, as a key policy would pin it: with several, the first.
     pub fn pcr16(&self) -> [u8; 48] {
-        nitro_attestation::guest_pcr(&self.guest)
+        self.guests[0]
+    }
+
+    /// What each guest measured to, PCR16 onward: what a client pins when there are several.
+    pub fn guests(&self) -> &[[u8; 48]] {
+        &self.guests
     }
 
     /// Every wake signal the guest raised, in order.

@@ -11,4 +11,6 @@ world app {
     include enclave:tasks/background@0.1.0;
     import enclave:notify/notify@0.1.0;
     include enclave:telemetry/observed@0.1.0;
+    import enclave:calls/caller@0.1.0;
+    import wasi:keyvalue/store@0.2.0-draft2;
 }

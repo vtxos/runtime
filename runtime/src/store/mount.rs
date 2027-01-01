@@ -80,7 +80,7 @@ pub async fn connect(config: &MountConfig) -> Result<Arc<dyn Backend>> {
     } else {
         AwsS3Backend::connect(config.backend_config())
             .await
-            .context("connecting to the roots bucket")?
+            .with_context(|| format!("connecting to the bucket {}", config.roots_bucket))?
     };
     Ok(Arc::new(backend))
 }

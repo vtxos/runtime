@@ -42,7 +42,9 @@ mod sealed;
 #[cfg(any(test, feature = "testing"))]
 mod static_key;
 
-pub use guest_secrets::{parse_guest_secrets, read_guest_secrets, GuestSecret};
+pub use guest_secrets::{
+    check_guest_secrets, parse_guest_secrets, read_guest_secrets, GuestSecret,
+};
 pub use kms::{KeyPointer, KmsAttestedKey, KmsKeyConfig};
 pub use operator::OperatorMaster;
 #[cfg(any(test, feature = "testing"))]
