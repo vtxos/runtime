@@ -232,8 +232,8 @@ impl MemoryBackend {
         *self.fail_next_put.write() = Some(e);
     }
 
-    /// Test-helper: the next conditional PUT stores its object and then fails
-    /// with `e`: what a lost response, or a client timeout, looks like.
+    /// Test-helper: the next PUT stores its object and then fails with `e`:
+    /// what a lost response, or a client timeout, looks like.
     pub fn fail_next_put_after_storing(&self, e: StoreError) {
         *self.fail_next_put_after_storing.write() = Some(e);
     }
@@ -363,6 +363,9 @@ impl Backend for MemoryBackend {
         g.pin_before_overwrite(&key, now);
         g.delete_markers.remove(&key);
         g.objects.insert(key.clone(), stored.clone());
+        if let Some(e) = self.fail_next_put_after_storing.write().take() {
+            return Err(e);
+        }
         Ok(self.meta_from_stored(&key, &stored))
     }
 
