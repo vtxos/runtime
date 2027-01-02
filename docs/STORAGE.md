@@ -98,7 +98,7 @@ There is no rewind. Before this, boot imported with `zpool import -T <anchored t
 
 Anchors are found by their retained versions, by galloping then bisecting, then one listing of the keys above the answer: a chain is resumed only from its highest surviving anchor. A host cannot hide the newest one behind a delete marker. An anchor deleted outright once its retention lapsed (what `s3:DeleteObjectVersion` allows then, and why production's retention is long) leaves a hole: one the probes land on makes the search answer too low while higher anchors survive, and the pool is refused rather than rolled back; one they never probe loses history, not the tip, which is what admission checks the disk against.
 
-**Releases.** Every anchor carries the runtime release (`ENCLAVE_RELEASE`, measured into PCR0) and the guest release (`AEGIRA_RELEASE` in the guest file's settings, measured into PCR16) that wrote it. Attaching refuses a pool whose newest anchor names a higher number of either, before it claims a generation. Since every attach that opens a pool anchors at once, an older release whose anchor was the newest can no longer open the pool afterwards.
+**Releases.** Every anchor carries the runtime release (`ENCLAVE_RELEASE`, measured into PCR0) and the guest release (`AEGIRA_RELEASE` in the guest file's settings, measured into PCR16; with several guests, that of the one users reach) that wrote it. Attaching refuses a pool whose newest anchor names a higher number of either, before it claims a generation. Since every attach that opens a pool anchors at once, an older release whose anchor was the newest can no longer open the pool afterwards.
 
 ### When a write is durable
 
@@ -121,7 +121,7 @@ After a crash, the next attach goes on from whatever reached the disk. Writes no
 | `/pools/<pool_id>/data` | A tenant's pool, mounted here once attached. A tenant id is the first 16 bytes of `SHA-256("aegira/tenant/v1" ‖ X)`, `X` being its wallet key; a guest without a gate (development only) gets the all-zero id, and a pool keyed by the release. The pool id is random, in the registry. |
 | `/pools/<pool_id>/runtime/devices` | The tenant's device records: JSON, each written to a temporary file and renamed over the record. Loaded when the pool is attached. |
 | `tenants/<tid>`, `regions/<r>`, `revoked/<tid>` | The registry, in the roots bucket: written once, read as the retained version. |
-| `versions/<vid>/sealed-key`, `versions/<vid>/tenant-keys/<tid>` | One release's own: its KMS pointer, and the tenant keys it keeps for background work. `vid` is `sha256(pcr0 ‖ pcr16)`. |
+| `versions/<vid>/sealed-key`, `versions/<vid>/tenant-keys/<tid>` | One release's own: its KMS pointer, and the tenant keys it keeps for background work. `vid` is `sha256(pcr0 ‖ pcr16)`, with PCR17 and on after those when there are [more guests](GUESTS.md). |
 
 No guest can reach `runtime` or another tenant (a different pool, a different encrypted device). A guest's only preopen is its own pool's `data` dataset, and `wasmtime-wasi` resolves paths through `cap-std`, which refuses `..` past the preopen, absolute paths and symlinks out of it.
 
@@ -152,7 +152,7 @@ Measured on the QEMU emulator, with the disk served by `nbd-stub.py` over usersp
 
 ## Booting a release
 
-A release is a runtime image and a guest: one PCR0 and one PCR16. Boot reads both, refusing an unmeasured guest, then looks for the release's sealed key at `versions/<vid>/sealed-key`:
+A release is a runtime image and a guest: one PCR0 and one PCR16. With [several guests](GUESTS.md) it is all of them, and their registers from PCR16 on. Boot reads them, refusing an unmeasured guest, then looks for the release's sealed key at `versions/<vid>/sealed-key`:
 
 | Observed | Outcome |
 |---|---|

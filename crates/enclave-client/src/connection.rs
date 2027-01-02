@@ -8,10 +8,13 @@ use sha2::{Digest, Sha256, Sha384};
 use crate::document::{verify, AttestationDocument};
 use crate::error::{Error, Result};
 
-/// The register the runtime measures its guest component into.
+/// The first register the runtime measures a guest into: the one, for an enclave with one guest.
 pub const PCR_GUEST: u32 = 16;
 
-/// What a client pins. The same three values `wallet-client` and `nitro-attest` take.
+/// The last. The guests fill them in the order of their hashes.
+const PCR_GUEST_LAST: u32 = 31;
+
+/// What a client pins. The same values `wallet-client` and `nitro-attest` take.
 #[derive(Debug, Clone)]
 pub struct Pins {
     /// DER or PEM of the root the chain must reach. [`crate::AWS_NITRO_ROOT_G1_PEM`] in
@@ -19,9 +22,12 @@ pub struct Pins {
     pub trust_root: Vec<u8>,
     /// The runtime image, 48 bytes.
     pub pcr0: Vec<u8>,
-    /// The guest component, 48 bytes — see [`guest_pcr`]. An identity only together with PCR0:
-    /// the runtime is what writes this register, so PCR0 is what says it was this runtime.
-    pub pcr16: Vec<u8>,
+    /// What every guest the enclave runs measures to, 48 bytes each, in any order — see
+    /// [`guest_pcr`]. An enclave that runs another one, or not all of these, is refused.
+    ///
+    /// An identity only together with PCR0: the runtime is what writes these registers, so PCR0 is
+    /// what says it was this runtime.
+    pub guests: Vec<Vec<u8>>,
     /// How old a document may be. It is fetched live, on the response it attests.
     pub max_age: Duration,
 }
@@ -45,9 +51,9 @@ pub struct Attested {
 /// read from the socket, not from anything the server said. `nonce` is what the client sent in
 /// `x-enclave-nonce`, decoded.
 ///
-/// Checks, in order: the signature and chain to the pinned root; PCR0 and PCR16; the nonce; the
-/// age; that `user_data` is the runtime's 68-byte layout; that its certificate hash is the served
-/// certificate's; and that its guest hash measures to the PCR16 the document carries.
+/// Checks, in order: the signature and chain to the pinned root; PCR0 and the guests' registers;
+/// the nonce; the age; that `user_data` is the runtime's 68-byte layout; that its certificate hash
+/// is the served certificate's; and that its guest hash is of one of those guests.
 pub fn verify_connection(
     cose: &[u8],
     pins: &Pins,
@@ -83,10 +89,11 @@ pub fn verify_connection(
         });
     }
 
-    // The runtime puts sha256(component) in user_data and extends PCR16 with the same value, so the
-    // two must agree. PCR16 already matched the pin; this says the user_data describes that guest.
-    let pcr16 = document.pcr(PCR_GUEST).ok_or(Error::PcrMissing(PCR_GUEST))?;
-    if pcr_after_one_extend(&hashes.guest).as_slice() != pcr16 {
+    // The runtime puts sha256(component) of the guest that answers in user_data, and extended that
+    // guest's register with the same value. The registers already matched the pins; this says the
+    // user_data describes one of those guests.
+    let answering = pcr_after_one_extend(&hashes.guest);
+    if !guest_registers(&document).any(|(_, pcr)| pcr.as_slice() == answering) {
         return Err(Error::GuestMismatch { guest: hex::encode(hashes.guest) });
     }
 
@@ -97,19 +104,33 @@ pub fn verify_connection(
     })
 }
 
-/// PCR0 and PCR16 are the pinned ones: this runtime, serving this guest.
+/// The registers of the guests the enclave runs.
+fn guest_registers(document: &AttestationDocument) -> impl Iterator<Item = (&u32, &Vec<u8>)> {
+    document.pcrs.range(PCR_GUEST..=PCR_GUEST_LAST)
+}
+
+/// This runtime, running these guests and no others.
 pub(crate) fn check_pcrs(document: &AttestationDocument, pins: &Pins) -> Result<()> {
-    for (index, expected) in [(0, &pins.pcr0), (PCR_GUEST, &pins.pcr16)] {
-        let got = document.pcr(index).ok_or(Error::PcrMissing(index))?;
-        if got != expected.as_slice() {
-            return Err(Error::PcrMismatch {
-                index,
-                got: hex::encode(got),
-                expected: hex::encode(expected),
-            });
-        }
+    let pcr0 = document.pcr(0).ok_or(Error::PcrMissing(0))?;
+    if pcr0 != pins.pcr0.as_slice() {
+        return Err(Error::PcrMismatch {
+            index: 0,
+            got: hex::encode(pcr0),
+            expected: hex::encode(&pins.pcr0),
+        });
     }
-    Ok(())
+    document.pcr(PCR_GUEST).ok_or(Error::PcrMissing(PCR_GUEST))?;
+    let mut pinned: Vec<&Vec<u8>> = pins.guests.iter().collect();
+    for (index, got) in guest_registers(document) {
+        let Some(found) = pinned.iter().position(|pcr| *pcr == got) else {
+            return Err(Error::UnpinnedGuest { index: *index, got: hex::encode(got) });
+        };
+        pinned.swap_remove(found);
+    }
+    match pinned.first() {
+        Some(pcr) => Err(Error::MissingGuest { expected: hex::encode(pcr) }),
+        None => Ok(()),
+    }
 }
 
 /// No older than the pins allow. A document stamped in the future counts its distance as age.
@@ -162,7 +183,64 @@ pub fn pcr_after_one_extend(data: &[u8]) -> [u8; 48] {
     Sha384::new().chain_update([0u8; 48]).chain_update(data).finalize().into()
 }
 
-/// The PCR16 an enclave serving `component` attests — what `nitro-attest --measure` prints.
+/// What the guest `component` measures to, whichever register it is in — what
+/// `nitro-attest --measure` prints.
 pub fn guest_pcr(component: &[u8]) -> [u8; 48] {
     pcr_after_one_extend(&Sha256::digest(component))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn document(pcrs: &[(u32, u8)]) -> AttestationDocument {
+        AttestationDocument {
+            module_id: String::new(),
+            timestamp_ms: 0,
+            digest: "SHA384".into(),
+            pcrs: pcrs.iter().map(|(index, byte)| (*index, vec![*byte; 48])).collect(),
+            certificate: vec![],
+            cabundle: vec![],
+            public_key: None,
+            user_data: None,
+            nonce: None,
+        }
+    }
+
+    /// The guests that are pinned are the guests that run, in any order: not one more, one fewer or
+    /// another one.
+    #[test]
+    fn exactly_the_pinned_guests_are_accepted() {
+        let check = |guests: &[(u32, u8)], pinned: &[u8]| {
+            let pins = Pins {
+                trust_root: vec![],
+                pcr0: vec![1; 48],
+                guests: pinned.iter().map(|byte| vec![*byte; 48]).collect(),
+                max_age: Duration::ZERO,
+            };
+            check_pcrs(&document(&[&[(0, 1), (1, 9), (2, 9)], guests].concat()), &pins)
+        };
+
+        check(&[(16, 2)], &[2]).unwrap();
+        check(&[(16, 2), (17, 3), (18, 4)], &[4, 2, 3]).unwrap();
+
+        for (guests, pinned, unpinned) in [
+            (&[(16, 2)][..], &[][..], 16),
+            (&[(16, 2)], &[3], 16),
+            (&[(16, 2), (17, 3)], &[2], 17),
+            (&[(16, 2), (17, 3)], &[3], 16),
+            (&[(16, 2), (17, 3)], &[2, 2], 17),
+            (&[(16, 2), (31, 4)], &[2], 31),
+        ] {
+            let err = check(guests, pinned).unwrap_err();
+            assert!(
+                matches!(err, Error::UnpinnedGuest { index, .. } if index == unpinned),
+                "{guests:?} {pinned:?}: {err}"
+            );
+        }
+        let err = check(&[(16, 2)], &[2, 3]).unwrap_err();
+        assert!(matches!(err, Error::MissingGuest { .. }), "{err}");
+        let err = check(&[], &[]).unwrap_err();
+        assert!(matches!(err, Error::PcrMissing(16)), "{err}");
+    }
 }

@@ -19,6 +19,13 @@ world guest {
     // The wallet key, held by the runtime: its FROST rounds, asked for.
     import enclave:signer/wallet@0.1.0;
 
+    // The enclave's other guests, called by their ids for the user who signed in.
+    import enclave:calls/caller@0.1.0;
+
+    // Data that is not sensitive, kept outside the tenant's disk: `open("default")`.
+    import wasi:keyvalue/store@0.2.0-draft2;
+    import wasi:keyvalue/atomics@0.2.0-draft2;
+
     // Spans and metrics, attributed by the runtime to the tenant this invocation runs for.
     include enclave:telemetry/observed@0.1.0;
 }

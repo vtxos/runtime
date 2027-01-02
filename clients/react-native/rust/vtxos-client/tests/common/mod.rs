@@ -29,7 +29,7 @@ pub fn pins(h: &Harness) -> Pins {
     Pins {
         trust_root: h.trust_root(),
         pcr0: h.pcr0().to_vec(),
-        pcr16: h.pcr16().to_vec(),
+        guests: vec![h.pcr16().to_vec()],
         max_age: Duration::from_secs(300),
     }
 }

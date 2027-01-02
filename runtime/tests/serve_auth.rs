@@ -153,7 +153,8 @@ async fn start_with_background(background: bool) -> Harness {
     let nsm = Arc::new(SigningNsm::new());
     // As `main` does, before anything could attest: the documents this server
     // produces carry PCR16 because the guest it serves was measured into it.
-    enclave_runtime::measure_guest(nsm.as_ref(), &bytes).expect("measuring the guest");
+    enclave_runtime::measure_guest(nsm.as_ref(), nitro_nsm::PCR_GUEST, &bytes)
+        .expect("measuring the guest");
     let entropy: Arc<dyn nitro_nsm::Nsm> = nsm.clone();
     let keys = Arc::new(enclave_runtime::signer::Keys::new(
         fs.registry().clone(),
@@ -206,6 +207,7 @@ async fn start_with_background(background: bool) -> Harness {
                 max_interaction: std::time::Duration::from_secs(300),
                 tenancy: Some(Arc::new(Tenancy::new(PoolLimits::default()))),
                 authentication: Some((auth, gate)),
+                ..Default::default()
             },
         )
         .await;

@@ -86,6 +86,16 @@ pub struct ServeConfig {
     /// development and QEMU arrangement, and [`serve_component`] says so
     /// loudly at startup rather than leaving it to be noticed.
     pub authentication: Option<(Arc<AuthEndpoints>, Arc<Gate>)>,
+    /// The enclave's other guests, for this one and each other to call. See
+    /// [`crate::calls`]. They require authentication: a call names the user it
+    /// is for.
+    pub guests: Vec<crate::guest::Guest>,
+    /// How often each of those has its `tick`.
+    pub tick_every: Duration,
+    /// The table behind `wasi:keyvalue`, for every guest. `None` refuses to
+    /// open it. It requires authentication too: values are sealed from the
+    /// operator master. See [`crate::keyvalue`].
+    pub key_value: Option<Arc<dyn crate::keyvalue::Table>>,
 }
 
 impl Default for ServeConfig {
@@ -117,6 +127,9 @@ impl Default for ServeConfig {
             // for, never inherited.
             tenancy: None,
             authentication: None,
+            guests: Vec::new(),
+            tick_every: DEFAULT_TICK_EVERY,
+            key_value: None,
         }
     }
 }
@@ -141,6 +154,9 @@ const SILENT_TICKS_BEFORE_TRAP: u32 = 8;
 
 /// Default ceiling on producing a response head.
 const DEFAULT_REQUEST_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// How often a guest that is called has its `tick`, by default.
+const DEFAULT_TICK_EVERY: Duration = Duration::from_secs(60);
 
 /// How long a client has to finish the TLS handshake. Nothing else bounds a
 /// connection before its first request, so without this a peer that opens
@@ -277,6 +293,10 @@ pub struct ServeHandle {
     notify: Option<Arc<crate::notify::Notifier>>,
     /// What each wallet's dealt share is recomputed from, for `enclave:signer`.
     signer_keys: Option<Arc<crate::signer::Keys>>,
+    /// The enclave's other guests, for `enclave:calls`.
+    guests: Option<Arc<crate::calls::Guests>>,
+    /// What `wasi:keyvalue` keeps its values in.
+    key_value: Option<Arc<crate::keyvalue::KeyValue>>,
     /// Where each invocation's trace and metrics go. Every invocation gets a context, so a guest's
     /// telemetry calls always resolve.
     telemetry: crate::telemetry::Telemetry,
@@ -380,11 +400,7 @@ impl ServeHandle {
             .map_err(|e| anyhow::anyhow!(e.to_string()))
             .context("compiling guest component")?;
 
-        let mut linker = build_linker(engine).map_err(|e| anyhow::anyhow!(e.to_string()))?;
-        wasmtime_wasi_http::p2::add_only_http_to_linker_async(&mut linker)
-            .map_err(|e| anyhow::anyhow!(e.to_string()))
-            .context("adding wasi:http to the linker")?;
-
+        let linker = build_linker(engine).map_err(|e| anyhow::anyhow!(e.to_string()))?;
         let instance_pre: InstancePre<State> = linker
             .instantiate_pre(&component)
             .map_err(|e| anyhow::anyhow!(e.to_string()))
@@ -404,6 +420,8 @@ impl ServeHandle {
             tasks: None,
             notify: None,
             signer_keys: None,
+            guests: None,
+            key_value: None,
             telemetry: Default::default(),
             shape,
             guest: Arc::new(guest),
@@ -495,6 +513,7 @@ impl ServeHandle {
                 self.telemetry
                     .context(job.tenant, crate::telemetry::Invocation::Task),
             );
+            store.data_mut().key_value = self.key_value.as_ref().map(|kv| kv.user(job.tenant));
             let run = instance
                 .get_typed_func::<(String, Vec<u8>), (std::result::Result<Vec<u8>, String>,)>(
                     &mut store, "run-task",
@@ -719,6 +738,15 @@ impl ServeHandle {
             self.telemetry
                 .context(tenant_id, crate::telemetry::Invocation::Request),
         );
+        instance.store.data_mut().key_value = self.key_value.as_ref().map(|kv| kv.user(tenant_id));
+        // Here and nowhere else: a call is made for the user who signed in.
+        instance.store.data_mut().caller =
+            self.guests
+                .as_ref()
+                .map(|guests| crate::calls::CallerContext {
+                    guests: guests.clone(),
+                    user: tenant_id,
+                });
         // Here and nowhere else: signing needs the wallet's half of each round,
         // so its owner connected.
         instance.store.data_mut().signer =
@@ -1793,6 +1821,9 @@ impl Server {
             let runner: Arc<dyn crate::tasks::Runner> = self.guest.clone();
             scheduler.spawn(queue.clone().run(runner));
         }
+        for ticks in self.guest.guests.iter().flat_map(|guests| guests.ticks()) {
+            scheduler.spawn(ticks);
+        }
         let listener = TcpListener::bind(self.addr)
             .await
             .with_context(|| format!("binding {}", self.addr))?;
@@ -1981,6 +2012,31 @@ pub async fn serve_component(
         let (notifier, forwarder) = crate::notify::start(registry, clock, client);
         notify_forwarder = Some(forwarder);
         handle = handle.with_notify(notifier)?;
+    }
+
+    if let Some(table) = config.key_value.take() {
+        let (auth, _) = config.authentication.as_ref().context(
+            "the KV store requires authentication: its values are sealed from the operator master",
+        )?;
+        let master = auth.keys().master().clone();
+        handle.key_value = Some(crate::keyvalue::KeyValue::new(table, master));
+    }
+    if !config.guests.is_empty() {
+        anyhow::ensure!(
+            config.authentication.is_some(),
+            "guests calling guests requires authentication: a call is for the user who signed in"
+        );
+        let guests = crate::calls::Guests::start(
+            &engine,
+            std::mem::take(&mut config.guests),
+            config.tick_every,
+            handle.environment(),
+            handle.key_value.as_ref(),
+            &telemetry,
+        )
+        .await?;
+        tracing::info!(?guests, "guests are ready to be called");
+        handle.guests = Some(Arc::new(guests));
     }
 
     // Before the listener binds. A guest that will not instantiate should stop

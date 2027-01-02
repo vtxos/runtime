@@ -1,0 +1,23 @@
+# A workspace of its own, with its own lock file and its own target directory, as the other
+# example guests are.
+[workspace]
+
+[package]
+name = "guest-notes"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[[bin]]
+name = "guest-notes"
+path = "src/main.rs"
+
+[dependencies]
+# The runtime's WIT, and the bindings of a guest that is called: `enclave_wit::callee`.
+enclave-wit = { path = "../../wit" }
+wit-bindgen = { version = "0.51", features = ["async-spawn"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1

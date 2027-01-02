@@ -136,6 +136,14 @@ pub struct Expectations {
     /// because the image does not contain the guest and the runtime is what
     /// writes the guest register. See [`Expectations::pcr`].
     pub pcrs: BTreeMap<u32, Vec<u8>>,
+    /// What every guest the enclave runs measures to ([`guest_pcr`]), in any
+    /// order. Which of their registers holds which follows from their hashes,
+    /// and can change when one of them is replaced.
+    ///
+    /// To pin one guest, here or by its register in `pcrs`, is to pin them
+    /// all: a document that lists another fails the check, since something is
+    /// running that the caller has not approved.
+    pub guests: Vec<Vec<u8>>,
     /// The nonce the verifier sent. Rejects a replayed document.
     pub nonce: Option<Vec<u8>>,
     /// Required `user_data`, byte for byte.
@@ -159,6 +167,13 @@ impl Expectations {
     /// Require the document to have been produced by a given enclave image.
     pub fn pcr0(self, value: impl Into<Vec<u8>>) -> Self {
         self.pcr(0, value)
+    }
+
+    /// Require the enclave to run these guests and no others: what each
+    /// measures to, in any order.
+    pub fn guests(mut self, pcrs: impl IntoIterator<Item = Vec<u8>>) -> Self {
+        self.guests.extend(pcrs);
+        self
     }
 
     pub fn user_data(mut self, value: impl Into<Vec<u8>>) -> Self {
@@ -188,6 +203,8 @@ impl Verified {
                 );
             }
         }
+
+        self.expect_guests(expectations)?;
 
         if let Some(want) = &expectations.nonce {
             match &self.document.nonce {
@@ -224,6 +241,34 @@ impl Verified {
         }
 
         Ok(())
+    }
+
+    /// The guests that were pinned, by register or by what they measure to, are
+    /// the guests that are running: each one, and nothing else.
+    fn expect_guests(&self, expectations: &Expectations) -> Result<()> {
+        let registers = PCR_GUEST..=PCR_GUEST_LAST;
+        let by_register = expectations.pcrs.range(registers.clone());
+        let by_register = by_register.map(|(_, pcr)| pcr);
+        let mut pinned: Vec<&Vec<u8>> = by_register.chain(&expectations.guests).collect();
+        if pinned.is_empty() {
+            return Ok(());
+        }
+        for (index, got) in self.document.pcrs.range(registers) {
+            match pinned.iter().position(|pcr| *pcr == got) {
+                Some(found) => pinned.swap_remove(found),
+                None => bail!(
+                    "PCR{index} holds {}, a guest that is not pinned",
+                    hex::encode(got)
+                ),
+            };
+        }
+        match pinned.first() {
+            Some(missing) => bail!(
+                "no PCR holds {}, a guest that is pinned",
+                hex::encode(missing)
+            ),
+            None => Ok(()),
+        }
     }
 }
 
@@ -616,6 +661,10 @@ pub fn sha256(bytes: &[u8]) -> [u8; 32] {
 /// `enclave-runtime` holds the two together.
 pub const PCR_GUEST: u32 = 16;
 
+/// The last register a guest can be in. An enclave's guests fill them from
+/// [`PCR_GUEST`] on, one each, in the order of their hashes.
+pub const PCR_GUEST_LAST: u32 = 31;
+
 /// What a register holds after exactly one extension with `data`, starting
 /// from zero: `SHA384(0⁴⁸ ‖ data)`.
 pub fn pcr_after_one_extend(data: &[u8]) -> [u8; 48] {
@@ -627,11 +676,13 @@ pub fn pcr_after_one_extend(data: &[u8]) -> [u8; 48] {
     out
 }
 
-/// The [`PCR_GUEST`] value an enclave serving `component` attests.
+/// What an enclave running the guest `component` attests in its register: in
+/// [`PCR_GUEST`] when it is the only one.
 ///
 /// The runtime extends the register once with `sha256(component)` and locks
-/// it, so the value follows from the component alone — which is what lets a
-/// client, or a key policy, pin a guest it holds a copy of.
+/// it, so the value follows from the component alone, whichever register it is
+/// in — which is what lets a client, or a key policy, pin a guest it holds a
+/// copy of.
 ///
 /// It is an identity only **together with PCR0**. The runtime does the
 /// extending, so an enclave running someone else's runtime can put this value
@@ -685,6 +736,53 @@ mod tests {
             )
             .unwrap_err();
         assert!(format!("{err:#}").contains("no PCR16"), "{err:#}");
+    }
+
+    /// The guests that are pinned are the guests that run: not one more, one
+    /// fewer or another one. Their order is nothing a client has to know.
+    #[test]
+    fn exactly_the_pinned_guests_are_accepted() {
+        let chain = crate::testing::TestChain::new().unwrap();
+        let pcrs = BTreeMap::from([
+            (0, vec![0x0e; 48]),
+            (PCR_GUEST, guest_pcr(b"one").to_vec()),
+            (17, guest_pcr(b"two").to_vec()),
+        ]);
+        let verified = verify(
+            &chain.document_with_pcrs(None, None, pcrs).unwrap(),
+            &VerifyOptions {
+                trust_root: chain.root_der().to_vec(),
+                now: SystemTime::now(),
+                allow_untrusted_root: false,
+            },
+        )
+        .unwrap();
+        let check = |expected: &Expectations| verified.expect(expected, SystemTime::now());
+
+        let guests = |names: &[&[u8]]| {
+            let pcrs = names.iter().map(|name| guest_pcr(name).to_vec());
+            check(&Expectations::default().guests(pcrs))
+        };
+
+        check(&Expectations::default().pcr0([0x0e; 48])).expect("no guest was asked about");
+        guests(&[b"one", b"two"]).expect("both are pinned");
+        guests(&[b"two", b"one"]).expect("and in any order");
+        for (pinned, why) in [
+            (&[b"one" as &[u8]][..], "PCR17 holds"),
+            (&[b"two"], "PCR16 holds"),
+            (&[b"one", b"six"], "PCR17 holds"),
+            (&[b"one", b"one"], "PCR17 holds"),
+            (&[b"one", b"two", b"six"], "no PCR holds"),
+        ] {
+            let err = guests(pinned).unwrap_err().to_string();
+            assert!(err.contains(why), "{pinned:?}: {err}");
+        }
+
+        // By their registers it is the same.
+        let one = Expectations::default().pcr(PCR_GUEST, guest_pcr(b"one"));
+        let err = check(&one).unwrap_err().to_string();
+        assert!(err.contains("PCR17 holds"), "{err}");
+        check(&one.pcr(17, guest_pcr(b"two"))).expect("both are pinned");
     }
 
     /// The published fingerprint of the AWS Nitro Enclaves root. If the
@@ -906,6 +1004,7 @@ mod tests {
             .expect(
                 &Expectations {
                     pcrs: [(0u32, vec![0x07; 48])].into(),
+                    guests: vec![],
                     nonce: Some(b"n".to_vec()),
                     user_data: Some(b"ud".to_vec()),
                     max_age: Some(Duration::from_secs(60)),

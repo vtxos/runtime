@@ -21,46 +21,20 @@ pub const GUEST_SETTINGS_SECTION: &str = "enclave-guest-env";
 /// Only the component's own sections are read, not those of modules nested inside it, and one
 /// section at most: two would be two answers to the same question.
 pub fn from_guest(component: &[u8]) -> anyhow::Result<Vec<(String, String)>> {
-    use anyhow::{bail, ensure, Context};
+    use anyhow::{ensure, Context};
 
-    fn leb128(bytes: &[u8], at: &mut usize) -> anyhow::Result<usize> {
-        let mut value = 0usize;
-        for shift in (0..35).step_by(7) {
-            let byte = *bytes.get(*at).context("a truncated guest file")?;
-            *at += 1;
-            value |= usize::from(byte & 0x7f) << shift;
-            if byte & 0x80 == 0 {
-                return Ok(value);
-            }
-        }
-        bail!("a malformed guest file: an over-long length")
-    }
-
-    ensure!(
-        component.len() >= 8 && component.starts_with(b"\0asm"),
-        "the guest is not a wasm file"
-    );
     let mut found: Option<&[u8]> = None;
-    let mut at = 8;
-    while at < component.len() {
-        let id = component[at];
-        at += 1;
-        let size = leb128(component, &mut at)?;
-        let end = at.checked_add(size).filter(|&e| e <= component.len());
-        let end = end.context("a malformed guest file: a section runs past its end")?;
-        if id == 0 {
-            let mut name_at = at;
-            let name_len = leb128(component, &mut name_at)?;
-            let name_end = name_at
-                .checked_add(name_len)
-                .filter(|&e| e <= end)
-                .context("a malformed guest file: a section name runs past its section")?;
-            if &component[name_at..name_end] == GUEST_SETTINGS_SECTION.as_bytes() {
-                ensure!(found.is_none(), "the guest file carries its settings twice");
-                found = Some(&component[name_end..end]);
-            }
+    for section in sections(component, 0)? {
+        let mut name_at = 0;
+        let name_len = leb128(section, &mut name_at)?;
+        let name_end = name_at
+            .checked_add(name_len)
+            .filter(|&e| e <= section.len())
+            .context("a malformed guest file: a section name runs past its section")?;
+        if &section[name_at..name_end] == GUEST_SETTINGS_SECTION.as_bytes() {
+            ensure!(found.is_none(), "the guest file carries its settings twice");
+            found = Some(&section[name_end..]);
         }
-        at = end;
     }
 
     let Some(section) = found else {
@@ -84,6 +58,45 @@ pub fn from_guest(component: &[u8]) -> anyhow::Result<Vec<(String, String)>> {
         settings.push((name.to_string(), value.to_string()));
     }
     Ok(settings)
+}
+
+/// A component's own sections with this `id`, 0 being the custom ones.
+pub(crate) fn sections(component: &[u8], id: u8) -> anyhow::Result<Vec<&[u8]>> {
+    use anyhow::{ensure, Context};
+
+    ensure!(
+        component.len() >= 8 && component.starts_with(b"\0asm"),
+        "the guest is not a wasm file"
+    );
+    let mut found = Vec::new();
+    let mut at = 8;
+    while at < component.len() {
+        let this = component[at];
+        at += 1;
+        let size = leb128(component, &mut at)?;
+        let end = at.checked_add(size).filter(|&e| e <= component.len());
+        let end = end.context("a malformed guest file: a section runs past its end")?;
+        if this == id {
+            found.push(&component[at..end]);
+        }
+        at = end;
+    }
+    Ok(found)
+}
+
+fn leb128(bytes: &[u8], at: &mut usize) -> anyhow::Result<usize> {
+    use anyhow::Context;
+
+    let mut value = 0usize;
+    for shift in (0..35).step_by(7) {
+        let byte = *bytes.get(*at).context("a truncated guest file")?;
+        *at += 1;
+        value |= usize::from(byte & 0x7f) << shift;
+        if byte & 0x80 == 0 {
+            return Ok(value);
+        }
+    }
+    anyhow::bail!("a malformed guest file: an over-long length")
 }
 
 /// The guest's settings with the deployment's guest secrets added (`crate::read_guest_secrets`).

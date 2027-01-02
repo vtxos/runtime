@@ -4,7 +4,8 @@
 //! to another key — an account blob over a certificate, one tenant's cached
 //! key over another's — by anyone who can write to the bucket.
 
-use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce, NONCE_LEN};
+pub use aws_lc_rs::aead::NONCE_LEN;
+use aws_lc_rs::aead::{Aad, LessSafeKey, Nonce};
 
 use crate::store::error::{StoreError, StoreResult};
 

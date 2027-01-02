@@ -385,14 +385,20 @@
           # delivered through the `<name>-tasks` resources the deployment makes.
           ENCLAVE_TASKS = lib.boolToString (deployment.tasks or false);
 
+          # The KV store any guest can use (runtime/src/keyvalue.rs), in the
+          # `<name>-kv` DynamoDB table the deployment makes, under the instance
+          # role's grant to it.
+          ENCLAVE_KV = lib.boolToString (deployment.kv or false);
+
           # Registration is open: anyone who can reach the port may create a
           # tenant of their own. There is nothing to provision, and nothing an
           # image could leak by carrying it.
         } // lib.optionalAttrs (deployment ? guestSecrets) {
           # The secrets handed to the guest, by the SHA-256 each must have: KMS
           # ciphertext at `/<name>/guest-secret/<NAME>` in SSM, for a credential
-          # a public guest file cannot carry. Only when the deployment names
-          # some, so an image without them has the settings it had.
+          # a public guest file cannot carry. Those of a guest with an id are
+          # named `<guest id>/<NAME>`. Only when the deployment names some, so
+          # an image without them has the settings it had.
           ENCLAVE_GUEST_SECRETS = lib.concatStringsSep "," (
             lib.mapAttrsToList (n: sha256: "${n}=${sha256}") deployment.guestSecrets
           );
@@ -469,6 +475,8 @@
           # application replaces it below.
           ENCLAVE_ENDPOINT = "http://192.168.127.254:9000";
           ENCLAVE_FORCE_PATH_STYLE = "1";
+          # The KV store's table, in LocalEmu on the host.
+          ENCLAVE_KV_ENDPOINT = "http://192.168.127.254:4566";
           ENCLAVE_MASTER_KEY = "00000000000000000000000000000000000000000000000000000000000000ab";
           AWS_ACCESS_KEY_ID = "minioadmin";
           AWS_SECRET_ACCESS_KEY = "minioadmin";

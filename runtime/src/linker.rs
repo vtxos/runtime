@@ -1,5 +1,5 @@
-//! The linker a guest sees: all of `wasmtime-wasi`, plus the runtime's own
-//! interfaces.
+//! The linker a guest sees: all of `wasmtime-wasi` and `wasi:http`, plus the
+//! runtime's own interfaces.
 //!
 //! `wasi:filesystem` is `wasmtime-wasi`'s, over the one directory a guest is
 //! preopened — its tenant's dataset on the pool, see [`crate::store::zfs`]. There used
@@ -16,10 +16,13 @@ use crate::state::State;
 pub fn build_linker(engine: &wasmtime::Engine) -> Result<Linker<State>> {
     let mut linker: Linker<State> = Linker::new(engine);
     wasmtime_wasi::p2::add_to_linker_async(&mut linker)?;
+    wasmtime_wasi_http::p2::add_only_http_to_linker_async(&mut linker)?;
     crate::tasks::add_to_linker(&mut linker)?;
     crate::notify::add_to_linker(&mut linker)?;
     crate::telemetry::add_to_linker(&mut linker)?;
     crate::signer::add_to_linker(&mut linker)?;
+    crate::keyvalue::add_to_linker(&mut linker)?;
+    crate::calls::add_to_linker(&mut linker)?;
     Ok(linker)
 }
 

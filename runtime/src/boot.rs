@@ -1,23 +1,24 @@
 //! Which release this enclave is, and what that release keeps.
 //!
-//! A **release** is a runtime image and a guest: the pair of PCR0 and PCR16 a
-//! KMS key policy names. Each release has a master secret of its own, minted by
-//! its first boot and released by KMS to that pair alone, and with it keeps the
+//! A **release** is a runtime image and its guests: PCR0 and a register for each
+//! guest, PCR16 onward ([`crate::guest`]), which together are what a KMS key
+//! policy pins. Each release has a master secret of its own, minted by
+//! its first boot and released by KMS to those alone, and with it keeps the
 //! keys of the tenants whose background work it runs ([`crate::store::registry`]).
 //! That is no other release's business.
 //!
 //! What every release shares is the tenants' data, and that is not keyed by any
 //! release. Each tenant's pool opens with the key its owner's share and the
 //! runtime's derive together at sign-in — the owner's half sent only to a release
-//! whose PCR0 and PCR16 its app approves — and is pinned to that key by its own
+//! whose image and guests its app approves — and is pinned to that key by its own
 //! anchor 0 ([`crate::store::zfs`]). So a new release reads every tenant's data
 //! exactly as the last one did, from the moment that tenant's owner signs in to
 //! it, and **nothing is migrated**.
 //!
 //! Booting is therefore small:
 //!
-//! 1. Read PCR0 and PCR16, refusing an unmeasured guest, before anything is
-//!    read from the store or asked of KMS.
+//! 1. Read PCR0 and the guests' registers, refusing an unmeasured guest, before
+//!    anything is read from the store or asked of KMS.
 //! 2. Find this release's sealed master secret, `versions/<vid>/sealed-key`,
 //!    and open it; or, on the release's first boot, mint one and write it
 //!    once, under Object Lock. That write is the release's lease: two first
@@ -36,7 +37,7 @@ use std::time::SystemTime;
 
 use crate::store::backend::{get_once, put_once, Backend, Once};
 use anyhow::{bail, Context, Result};
-use nitro_nsm::{Nsm, PCR_GUEST, PCR_ZERO};
+use nitro_nsm::{Nsm, MAX_GUESTS, PCR_GUEST, PCR_ZERO};
 
 use crate::keys::{MasterKeySource, SealedKey};
 use crate::store::crypto::VersionKeys;
@@ -52,18 +53,19 @@ pub enum BootMode {
     VersionResume,
 }
 
-/// The two measurements that say what an enclave is running.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// The measurements that say what an enclave is running: the runtime image and
+/// its guests.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Pair {
     /// The runtime image, measured by the hypervisor.
     pub pcr0: [u8; 48],
-    /// The guest component, measured by that runtime into [`PCR_GUEST`] and
-    /// locked before it asked for a key.
-    pub pcr16: [u8; 48],
+    /// The guests, from [`PCR_GUEST`] on: each measured by that runtime, and
+    /// its register locked, before it asked for a key. Never empty.
+    pub guests: Vec<[u8; 48]>,
 }
 
 impl Pair {
-    /// Read both from the device, refusing if the guest was never measured.
+    /// Read them from the device, refusing if no guest was measured.
     ///
     /// The first thing [`boot`] does, before anything is read from the store or
     /// asked of KMS. An enclave that reached KMS with PCR16 unlocked would
@@ -73,10 +75,28 @@ impl Pair {
         let pcr0 = nsm
             .describe_pcr(0)
             .context("reading PCR0; a release is named by it")?;
-        let guest = nsm
-            .describe_pcr(PCR_GUEST)
-            .context("reading PCR16, where the guest is measured")?;
-        if !guest.locked {
+        // Guests fill their registers without a gap, so the first that is not
+        // locked ends them.
+        let mut guests = Vec::new();
+        let mut ended = None;
+        for index in PCR_GUEST..PCR_GUEST + MAX_GUESTS as u16 {
+            let pcr = nsm
+                .describe_pcr(index)
+                .with_context(|| format!("reading PCR{index}, where a guest is measured"))?;
+            match (pcr.locked, ended) {
+                (false, _) => ended = ended.or(Some(index)),
+                (true, Some(gap)) => bail!(
+                    "PCR{index} is locked and PCR{gap} before it is not, so something other than \
+                     this runtime measured into it. Refusing to boot."
+                ),
+                (true, None) if pcr.value == PCR_ZERO => bail!(
+                    "PCR{index} is locked but was never extended, so it names no guest. Refusing \
+                     to boot."
+                ),
+                (true, None) => guests.push(register(&pcr.value, index)?),
+            }
+        }
+        if guests.is_empty() {
             bail!(
                 "PCR16 is not locked, so this enclave has not measured its guest. It must be \
                  measured and locked before any key is asked for: an attestation carries only \
@@ -84,25 +104,23 @@ impl Pair {
                  to boot."
             );
         }
-        if guest.value == PCR_ZERO {
-            bail!(
-                "PCR16 is locked but was never extended, so it names no guest. Refusing to boot."
-            );
-        }
         Ok(Pair {
             pcr0: register(&pcr0.value, 0)?,
-            pcr16: register(&guest.value, PCR_GUEST)?,
+            guests,
         })
     }
 
-    /// The release's id, `sha256(pcr0 ‖ pcr16)`: what names everything it
-    /// keeps. Both registers are SHA-384 and so always 48 bytes, which keeps
-    /// the concatenation unambiguous.
+    /// Every register that is part of the release, by its index.
+    pub fn registers(&self) -> impl Iterator<Item = (u16, &[u8; 48])> {
+        std::iter::once((0, &self.pcr0)).chain((PCR_GUEST..).zip(&self.guests))
+    }
+
+    /// The release's id, `sha256(pcr0 ‖ pcr16 ‖ …)`, one register for each
+    /// guest: what names everything it keeps. Every register is SHA-384 and so
+    /// always 48 bytes, which keeps the concatenation unambiguous.
     pub fn vid(&self) -> [u8; 32] {
-        let mut both = [0u8; 96];
-        both[..48].copy_from_slice(&self.pcr0);
-        both[48..].copy_from_slice(&self.pcr16);
-        nitro_attestation::sha256(&both)
+        let all: Vec<u8> = self.registers().flat_map(|(_, pcr)| *pcr).collect();
+        nitro_attestation::sha256(&all)
     }
 }
 
@@ -123,9 +141,9 @@ pub struct Booted {
     pub zfs: Arc<Zfs>,
     /// What this release keeps for itself.
     pub version_keys: Arc<VersionKeys>,
-    /// The runtime image and guest this enclave is running.
+    /// The runtime image and guests this enclave is running.
     pub pair: Pair,
-    /// `sha256(pcr0 ‖ pcr16)`.
+    /// [`Pair::vid`].
     pub vid: [u8; 32],
     /// How many tenants were attached from this release's cache.
     pub resumed: usize,
@@ -177,8 +195,7 @@ pub async fn boot(
         ),
         None => {
             tracing::info!(
-                pcr0 = %hex::encode(pair.pcr0),
-                pcr16 = %hex::encode(pair.pcr16),
+                version = %hex::encode(vid),
                 "this release's first boot on this store: minting its master key"
             );
             let (master, sealed) = key_source.mint().await.context("minting a master key")?;
@@ -237,38 +254,69 @@ mod tests {
     use super::*;
     use nitro_nsm::fake::FakeNsm;
 
-    fn pair(pcr0: u8, pcr16: u8) -> Pair {
+    fn pair(pcr0: u8, guests: &[u8]) -> Pair {
         Pair {
             pcr0: [pcr0; 48],
-            pcr16: [pcr16; 48],
+            guests: guests.iter().map(|b| [*b; 48]).collect(),
         }
     }
 
-    /// One id per release, so the id has to change with either register — and
-    /// with which register holds which value.
+    /// One id per release, so it changes with any register and with which
+    /// holds which value. With one guest it is what it always was, so nothing
+    /// such a release keeps moves.
     #[test]
-    fn a_release_id_names_both_measurements() {
-        let base = pair(1, 2).vid();
-        assert_eq!(pair(1, 2).vid(), base, "must be deterministic");
-        assert_ne!(pair(9, 2).vid(), base, "another runtime");
-        assert_ne!(pair(1, 9).vid(), base, "another guest");
-        assert_ne!(pair(2, 1).vid(), base, "registers swapped");
+    fn a_release_id_names_the_image_and_every_guest() {
+        let alone = pair(1, &[2]).vid();
+        let both = [[1u8; 48], [2u8; 48]].concat();
+        assert_eq!(alone, nitro_attestation::sha256(&both));
+        let ids = [
+            alone,
+            pair(9, &[2]).vid(),
+            pair(1, &[9]).vid(),
+            pair(2, &[1]).vid(),
+            pair(1, &[2, 3]).vid(),
+            pair(1, &[2, 4]).vid(),
+            pair(1, &[2, 3, 4]).vid(),
+        ];
+        let distinct: std::collections::BTreeSet<_> = ids.iter().collect();
+        assert_eq!(distinct.len(), ids.len());
+    }
+
+    #[test]
+    fn guests_are_read_back_in_order() {
+        use crate::guest::measure_guest;
+        let nsm = FakeNsm::new();
+        let measured = [16, 17, 18].map(|index| measure_guest(&nsm, index, &[index as u8]));
+        let read = Pair::read(&nsm).unwrap();
+        assert_eq!(read.pcr0, [0x10; 48], "the fake's PCR0");
+        assert_eq!(read.guests, measured.map(Result::unwrap));
+        let registers: Vec<u16> = read.registers().map(|(index, _)| index).collect();
+        assert_eq!(registers, [0, 16, 17, 18]);
+    }
+
+    /// Registers this runtime would never leave: one past a gap, and one
+    /// locked with nothing in it.
+    #[test]
+    fn registers_this_runtime_did_not_fill_are_refused() {
+        use crate::guest::measure_guest;
+        let gap = FakeNsm::new();
+        measure_guest(&gap, 16, b"a guest").unwrap();
+        measure_guest(&gap, 18, b"past a gap").unwrap();
+        let err = format!("{:#}", Pair::read(&gap).unwrap_err());
+        assert!(err.contains("PCR18 is locked and PCR17"), "{err}");
+
+        let empty = FakeNsm::new();
+        measure_guest(&empty, 16, b"a guest").unwrap();
+        empty.lock_pcr(17).unwrap();
+        let err = format!("{:#}", Pair::read(&empty).unwrap_err());
+        assert!(err.contains("PCR17 is locked but was never"), "{err}");
     }
 
     #[test]
     fn a_releases_key_lives_under_its_id() {
-        let k = sealed_key_key("p/", &pair(1, 2).vid());
+        let k = sealed_key_key("p/", &pair(1, &[2]).vid());
         assert!(k.starts_with("p/versions/"));
-        assert_ne!(k, sealed_key_key("p/", &pair(1, 3).vid()));
-    }
-
-    #[test]
-    fn a_measured_guest_is_read_back_as_the_pair() {
-        let nsm = FakeNsm::new();
-        let pcr16 = crate::guest::measure_guest(&nsm, b"a guest").unwrap();
-        let read = Pair::read(&nsm).unwrap();
-        assert_eq!(read.pcr16, pcr16);
-        assert_eq!(read.pcr0, [0x10; 48], "the fake's PCR0");
+        assert_ne!(k, sealed_key_key("p/", &pair(1, &[3]).vid()));
     }
 
     /// Boot's first refusal, and the one that keeps an unmeasured guest from

@@ -148,6 +148,7 @@ async fn start() -> Harness {
                 // These tests are about the attestation binding, which is
                 // reached under `/enclave/` and never passes the gate.
                 authentication: None,
+                ..Default::default()
             },
         )
         .await;

@@ -33,7 +33,7 @@ use crate::net::tls;
 /// AWS Nitro's root, which a real enclave's documents chain to.
 pub use enclave_client::AWS_NITRO_ROOT_G1_PEM;
 
-/// What the app pins: the root the documents chain to, the runtime image and the guest.
+/// What the app pins: the root the documents chain to, the runtime image and its guests.
 #[derive(Debug, Clone)]
 pub struct Pins {
     /// PEM or DER. [`enclave_client::AWS_NITRO_ROOT_G1_PEM`] for a real enclave; a dev enclave
@@ -41,8 +41,9 @@ pub struct Pins {
     pub trust_root: Vec<u8>,
     /// 48 bytes.
     pub pcr0: Vec<u8>,
-    /// 48 bytes.
-    pub pcr16: Vec<u8>,
+    /// What every guest the enclave runs measures to, 48 bytes each, in any order. An enclave that
+    /// runs another one is refused.
+    pub guests: Vec<Vec<u8>>,
     /// How old a document may be.
     pub max_age: Duration,
 }
@@ -52,7 +53,7 @@ impl From<&Pins> for enclave_client::Pins {
         enclave_client::Pins {
             trust_root: p.trust_root.clone(),
             pcr0: p.pcr0.clone(),
-            pcr16: p.pcr16.clone(),
+            guests: p.guests.clone(),
             max_age: p.max_age,
         }
     }

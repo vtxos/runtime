@@ -12,8 +12,9 @@ use wasmtime_wasi::{WasiCtx, WasiCtxView, WasiView};
 /// sums their growth. Over the cap, growth fails as the wasm spec allows
 /// (`memory.grow` answers -1), the guest's allocator fails, and that one call
 /// ends. Nothing else in the enclave notices. Eight request instances at once
-/// ([`crate::serve::http`]) and eight task attempts keep the total under what a
-/// 3 GiB enclave has.
+/// ([`crate::serve::http`]), eight task attempts and one run of each guest that
+/// is called ([`crate::calls`]) are the total: 2 GiB, which a 3 GiB enclave has,
+/// and this again for each of those guests.
 pub(crate) const INSTANCE_MEMORY_LIMIT: usize = 128 << 20;
 
 /// The accounting behind [`INSTANCE_MEMORY_LIMIT`], one per store.
@@ -101,6 +102,12 @@ pub struct State {
     pub(crate) telemetry: Option<crate::telemetry::TelemetryContext>,
     /// This tenant's wallet key, on an authenticated request only — see [`crate::signer`].
     pub(crate) signer: Option<crate::signer::SignerContext>,
+    /// This run's part of the KV store: its tenant's keys, or the guest's own when it was called —
+    /// see [`crate::keyvalue`].
+    pub(crate) key_value: Option<crate::keyvalue::KeyValueContext>,
+    /// The guests it may call and who for, when that is a user who signed in — see
+    /// [`crate::calls`].
+    pub(crate) caller: Option<crate::calls::CallerContext>,
     /// The instance's memory ceiling; the store's limiter points here.
     pub(crate) limits: InstanceLimits,
     wasi: WasiCtx,
@@ -118,6 +125,8 @@ impl State {
             notify: None,
             telemetry: None,
             signer: None,
+            key_value: None,
+            caller: None,
             limits: InstanceLimits::default(),
             wasi,
             table: ResourceTable::new(),

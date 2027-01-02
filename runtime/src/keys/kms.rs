@@ -33,7 +33,7 @@
 //!
 //! ## One key per release
 //!
-//! A policy names exactly one PCR0 and one PCR16 and can never be edited, so
+//! A policy names exactly one release, register by register, and can never be edited, so
 //! every release — a new guest as much as a new runtime — has a key of its own.
 //! The enclave creates it, at the release's genesis, with its final policy in
 //! the `CreateKey` call ([`policy::release_policy`]): nobody sets it up
@@ -73,7 +73,7 @@
 //! together, written once. Before
 //! [`open`](MasterKeySource::open) acts on anything the record says, it
 //! requires the receipt to verify against the pinned AWS Nitro root and to
-//! carry this enclave's PCR0 and PCR16. A document with those registers comes
+//! carry this enclave's registers. A document with those registers comes
 //! only from this release's own code running in a non-debug enclave, and that
 //! code attests a pointer at one place: the end of a safe mint. Its only other
 //! documents carry a recipient's public key and no `user_data`, or 68 bytes
@@ -107,7 +107,7 @@ use aws_sdk_kms::types::{
     KeyEncryptionMechanism, KeySpec, KeyUsageType, OriginType, RecipientInfo, Tag,
 };
 use base64::Engine as _;
-use nitro_nsm::{AttestationRequest, Nsm, PCR_GUEST};
+use nitro_nsm::{AttestationRequest, Nsm};
 use zeroize::Zeroizing;
 
 use super::recipient::RecipientKey;
@@ -379,7 +379,7 @@ impl KmsAttestedKey {
     }
 
     /// Require `receipt` to be this release's own attestation of `pointer`:
-    /// signed under the pinned root, with this enclave's PCR0 and PCR16, and
+    /// signed under the pinned root, with this enclave's registers, and
     /// committing to these bytes.
     ///
     /// The chain is judged at the document's own signing time, not now: a
@@ -403,20 +403,19 @@ impl KmsAttestedKey {
         if verified.trust != nitro_attestation::Trust::ChainVerified {
             bail!("the receipt does not chain to the pinned root");
         }
+        let expected = pair.registers().fold(
+            nitro_attestation::Expectations::default()
+                .user_data(receipt_commitment(pointer).to_vec()),
+            |expected, (index, pcr)| expected.pcr(u32::from(index), pcr.to_vec()),
+        );
         verified
-            .expect(
-                &nitro_attestation::Expectations::default()
-                    .pcr0(pair.pcr0.to_vec())
-                    .pcr(u32::from(PCR_GUEST), pair.pcr16.to_vec())
-                    .user_data(receipt_commitment(pointer).to_vec()),
-                signed_at,
-            )
+            .expect(&expected, signed_at)
             .context("the receipt is not this release's attestation of this pointer")
     }
 
     /// Refuse a key this enclave could not trust with its secret: one whose
     /// policy anybody could edit, or which releases to anything but this
-    /// enclave's `role`, PCR0 and PCR16 ([`policy`]). Read from KMS itself, over
+    /// enclave's `role` and registers ([`policy`]). Read from KMS itself, over
     /// TLS that ends in here, so the parent can withhold the answer but not
     /// forge it.
     ///
@@ -467,8 +466,7 @@ impl KmsAttestedKey {
         policy::check_policy(
             policy.policy().context("KMS returned no key policy")?,
             role,
-            &pair.pcr0,
-            &pair.pcr16,
+            &pair,
         )
         .with_context(|| format!("refusing KMS key {key_id}"))?;
         // A grant outlives every later change to the policy, so one made while
@@ -510,7 +508,7 @@ impl KmsAttestedKey {
         let created = self
             .kms
             .create_key()
-            .policy(policy::release_policy(role, &pair.pcr0, &pair.pcr16))
+            .policy(policy::release_policy(role, &pair))
             // The policy grants nobody `PutKeyPolicy`, which is the point, and
             // what KMS's lockout check exists to stop.
             .bypass_policy_lockout_safety_check(true)
@@ -1021,6 +1019,7 @@ mod tests {
         use aws_smithy_http_client::test_util::{ReplayEvent, StaticReplayClient};
         use aws_smithy_types::body::SdkBody;
         use nitro_attestation::testing::TestChain;
+        use nitro_nsm::PCR_GUEST;
         use serde_json::json;
         use std::sync::Mutex;
         use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -1101,7 +1100,7 @@ mod tests {
 
         /// What this enclave creates its key with.
         fn locked(pair: &Pair) -> serde_json::Value {
-            serde_json::from_str(&policy::release_policy(ROLE, &pair.pcr0, &pair.pcr16)).unwrap()
+            serde_json::from_str(&policy::release_policy(ROLE, pair)).unwrap()
         }
 
         /// An enclave with its guest measured and locked, as the runtime leaves
@@ -1267,12 +1266,9 @@ mod tests {
         #[tokio::test]
         async fn a_key_for_another_role_is_refused() {
             let (_, _, pair) = source(vec![]);
-            let theirs: serde_json::Value = serde_json::from_str(&policy::release_policy(
-                "arn:aws:iam::2:role/parent",
-                &pair.pcr0,
-                &pair.pcr16,
-            ))
-            .unwrap();
+            let theirs: serde_json::Value =
+                serde_json::from_str(&policy::release_policy("arn:aws:iam::2:role/parent", &pair))
+                    .unwrap();
             let (source, _, _) = source(vec![
                 described(),
                 policy_names(&["default"]),
@@ -1359,10 +1355,10 @@ mod tests {
                     module_id: "i-0test-enc0000000000".into(),
                     timestamp_ms: at.duration_since(UNIX_EPOCH).unwrap().as_millis() as u64,
                     digest: "SHA384".into(),
-                    pcrs: BTreeMap::from([
-                        (0, pair.pcr0.to_vec()),
-                        (u32::from(PCR_GUEST), pair.pcr16.to_vec()),
-                    ]),
+                    pcrs: pair
+                        .registers()
+                        .map(|(index, pcr)| (u32::from(index), pcr.to_vec()))
+                        .collect(),
                     certificate: chain.leaf.clone(),
                     cabundle: chain.cabundle.clone(),
                     public_key: None,
@@ -1389,11 +1385,15 @@ mod tests {
 
             let other_image = Pair {
                 pcr0: [1; 48],
-                ..pair
+                ..pair.clone()
             };
             let other_guest = Pair {
-                pcr16: [1; 48],
-                ..pair
+                guests: vec![[1; 48]],
+                ..pair.clone()
+            };
+            let one_more_guest = Pair {
+                guests: vec![pair.guests[0], [1; 48]],
+                ..pair.clone()
             };
             let mut tampered = ours.clone();
             *tampered.last_mut().unwrap() ^= 1;
@@ -1416,6 +1416,10 @@ mod tests {
                 (
                     forge(&chain, &other_guest, b"pointer", now),
                     "PCR16 mismatch",
+                ),
+                (
+                    forge(&chain, &one_more_guest, b"pointer", now),
+                    "PCR17 holds",
                 ),
                 (
                     forge(&chain, &pair, b"another pointer", now),
@@ -1482,7 +1486,7 @@ mod tests {
                 let nsm = measured();
                 let pair = Pair::read(&nsm).unwrap();
                 let account = Arc::new(Account {
-                    policy: policy::release_policy(ROLE, &pair.pcr0, &pair.pcr16),
+                    policy: policy::release_policy(ROLE, &pair),
                     secrets: Mutex::default(),
                     parameters: Mutex::default(),
                     calls: Mutex::default(),

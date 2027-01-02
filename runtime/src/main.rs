@@ -8,15 +8,16 @@
 //! there are so few: a setting exists only where two deployments of the same code need different
 //! values. Everything else is a constant here.
 //!
-//! The guest component is **not** in the image. The runtime fetches it at boot from
-//! [`GUEST_OBJECT`] in the roots bucket, then measures it into PCR16 and locks that register
-//! before it asks KMS for anything — see [`enclave_runtime::guest`]. The guest's own settings
-//! travel inside its file and are measured with it — see [`enclave_runtime::env`].
+//! The guests are **not** in the image. The runtime fetches them at boot from
+//! [`GUEST_PREFIX`](enclave_runtime::GUEST_PREFIX) in the roots bucket, then measures each into a
+//! register of its own, PCR16 onward, and locks it before it asks KMS for anything — see
+//! [`enclave_runtime::guest`]. A guest's own settings travel inside its file and are measured with
+//! it — see [`enclave_runtime::env`].
 //!
 //! The master secret comes from KMS, which releases it only against an attestation whose PCR0
-//! and PCR16 match the key policy. The emulator's alternatives — a static key, unsigned receipts,
-//! the host's clock, a local object store — are [`Testing`] settings, compiled into `testing`
-//! builds alone, so no setting can talk a production binary into any of them.
+//! and guests' registers match the key policy. The emulator's alternatives — a static key, unsigned
+//! receipts, the host's clock, a local object store — are [`Testing`] settings, compiled into
+//! `testing` builds alone, so no setting can talk a production binary into any of them.
 //!
 //! Settings and startup over [`enclave_runtime`], which is the same crate: the library half is
 //! everything below this file, and lives beside it rather than inside it so integration tests
@@ -27,14 +28,13 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
+use enclave_runtime::keyvalue::dynamo::{DynamoTable, TableConfig};
+use enclave_runtime::keyvalue::Table;
 use enclave_runtime::{
     open_clock, open_entropy, parse_bool_flag, serve_component, ClockSource, GuestEnvironment,
-    GuestSource, MasterKeySourceKind, MountConfig, NetworkConfig, NetworkMode, RandomSource,
-    ServeConfig, DEFAULT_NSM_DEVICE, DEFAULT_PTP_DEVICE, EXIT_RUNTIME_FAILURE,
+    MasterKeySourceKind, MountConfig, NetworkConfig, NetworkMode, RandomSource, ServeConfig,
+    DEFAULT_NSM_DEVICE, DEFAULT_PTP_DEVICE, EXIT_RUNTIME_FAILURE,
 };
-
-/// Where the guest is, in the roots bucket.
-const GUEST_OBJECT: &str = "guest/guest.wasm";
 
 /// Every interface, on 443. Inside an enclave the only interface is the one the parent's proxy
 /// reaches, and 443 is where it forwards.
@@ -283,7 +283,7 @@ struct Settings {
     /// from `/<name>/guest-secret/<NAME>` as KMS ciphertext only an approved release can have
     /// decrypted, taken only if it hashes to what is named here, and added to the guest's
     /// environment as `NAME`. A guest file is public, so a credential cannot be one of its
-    /// settings. Empty for none.
+    /// settings. `<guest id>/NAME` is for the guest with that id. Empty for none.
     guest_secrets: Vec<enclave_runtime::GuestSecret>,
 
     /// The push application wake signals go through: an AWS End User Messaging Push
@@ -294,6 +294,10 @@ struct Settings {
     /// requests are signed as the instance's own role, so there is no credential
     /// here to set, or to leak from a published image.
     push_app_id: Option<String>,
+
+    /// `wasi:keyvalue` for every guest, kept in the `<name>-kv` table in DynamoDB, which the
+    /// deployment creates. See [`enclave_runtime::keyvalue`].
+    kv: bool,
 
     /// Guest output to CloudWatch as well as the console: the `guest` stream of the
     /// `/<name>/guest` group, which the deployment creates.
@@ -375,6 +379,9 @@ struct Testing {
     /// An `http://` endpoint hands task metadata to whatever is listening, in clear.
     task_endpoint: Option<String>,
 
+    /// Point the KV store's DynamoDB client somewhere else: the emulator's stand-in for it.
+    kv_endpoint: Option<String>,
+
     /// Point the push client at a stub: an `http://` endpoint hands wake signals to
     /// whatever is listening, and requests to it are signed with a placeholder
     /// rather than the instance's role.
@@ -420,6 +427,7 @@ impl Testing {
             xray_endpoint: None,
             metrics_endpoint: None,
             task_endpoint: None,
+            kv_endpoint: None,
             push_endpoint: None,
             cosign_attestations: false,
         }
@@ -443,6 +451,7 @@ impl Testing {
         read!(env, xray_endpoint: optional());
         read!(env, metrics_endpoint: optional());
         read!(env, task_endpoint: optional());
+        read!(env, kv_endpoint: optional());
         read!(env, push_endpoint: optional());
         read!(env, cosign_attestations: flag());
         Ok(Testing {
@@ -461,6 +470,7 @@ impl Testing {
             xray_endpoint,
             metrics_endpoint,
             task_endpoint,
+            kv_endpoint,
             push_endpoint,
             cosign_attestations,
         })
@@ -493,6 +503,7 @@ impl Settings {
         read!(env, operator_master_sha256: optional());
         read!(env, guest_secrets: parsed(Vec::new(), enclave_runtime::parse_guest_secrets));
         read!(env, push_app_id: optional());
+        read!(env, kv: flag());
         read!(env, guest_logs: flag());
         read!(env, xray: flag());
         read!(env, metrics: flag());
@@ -513,6 +524,7 @@ impl Settings {
             operator_master_sha256,
             guest_secrets,
             push_app_id,
+            kv,
             guest_logs,
             xray,
             metrics,
@@ -529,8 +541,17 @@ impl Settings {
         format!("{}-roots", self.name)
     }
 
+    /// Where the KV store is.
+    fn kv_config(&self) -> Option<TableConfig> {
+        self.kv.then(|| TableConfig {
+            table: format!("{}-kv", self.name),
+            region: self.region.clone(),
+            endpoint: self.testing.kv_endpoint.clone(),
+        })
+    }
+
     /// The base of the SSM parameters holding each release's KMS ciphertext,
-    /// `<base>/<sha256(pcr0 ‖ pcr16)>/<the ciphertext's digest>`.
+    /// `<base>/<the release's id>/<the ciphertext's digest>`.
     fn master_key_parameter(&self) -> String {
         format!("/{}/master-key", self.name)
     }
@@ -782,37 +803,22 @@ async fn run() -> Result<enclave_runtime::GuestOutcome> {
     })?;
 
     let keys = enclave_runtime::open_key_source(&settings.master_key_config()?, entropy.clone())?;
-    let guest_source = GuestSource::Object {
-        key: GUEST_OBJECT.to_string(),
-    };
-    tracing::info!(
-        key_source = keys.describe(),
-        guest = %guest_source,
-        "starting"
-    );
+    tracing::info!(key_source = keys.describe(), "starting");
 
     let mount_config = settings.mount_config()?;
     let roots = enclave_runtime::connect(&mount_config).await?;
 
-    // The guest, before anything asks for a key. KMS releases the key against
-    // an attestation carrying PCR16, so PCR16 has to be final by then: measured,
-    // and locked so nothing can extend it afterwards. These same bytes are what
-    // get compiled and served below, so what was measured is what runs.
-    let component = enclave_runtime::fetch_guest(&guest_source, &roots).await?;
-    let guest_pcr = enclave_runtime::measure_guest(entropy.as_ref(), &component)?;
-    tracing::info!(
-        guest = %guest_source,
-        guest_sha256 = %hex::encode(nitro_attestation::sha256(&component)),
-        pcr16 = %hex::encode(guest_pcr),
-        "guest measured into PCR16 and locked"
-    );
-
-    // The guest's environment is the settings its file carries, measured into PCR16 with its
-    // code, and nothing else — see `env::from_guest`. Names only: a value can be a credential.
-    let env = enclave_runtime::env::from_guest(&component)?;
+    // The guests, before anything asks for a key. KMS releases the key against
+    // an attestation carrying their registers, so those have to be final by
+    // then: measured, and locked so nothing can extend them afterwards. These
+    // same bytes are what get compiled and served below, so what was measured is
+    // what runs.
+    let guests = enclave_runtime::load_guests(&roots, entropy.as_ref()).await?;
+    enclave_runtime::check_guest_secrets(&settings.guest_secrets, &guests)?;
+    let (mut guest, mut others) = enclave_runtime::for_users(guests)?;
     let release = enclave_runtime::Release {
         runtime: settings.release,
-        guest: guest_release(&env)?,
+        guest: guest_release(&guest.env)?,
     };
 
     // This release's key, and the tenants it kept. Every other tenant's pool
@@ -834,7 +840,7 @@ async fn run() -> Result<enclave_runtime::GuestOutcome> {
         mode = ?booted.mode,
         version = %hex::encode(booted.vid),
         pcr0 = %hex::encode(booted.pair.pcr0),
-        pcr16 = %hex::encode(booted.pair.pcr16),
+        guests = booted.pair.guests.len(),
         %release,
         resumed = booted.resumed,
         "version established"
@@ -842,26 +848,32 @@ async fn run() -> Result<enclave_runtime::GuestOutcome> {
 
     let zfs = booted.zfs.clone();
 
-    tracing::info!(
-        names = %env.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", "),
-        "guest environment: the settings the guest file carries"
-    );
-
-    // The deployment's guest secrets, now that this release can have KMS decrypt for it. A read
-    // or a check that fails stops the boot, as the key above would. Names only in the log.
-    let secrets = enclave_runtime::read_guest_secrets(
-        &settings.master_key_config()?,
-        entropy.clone(),
-        &settings.guest_secrets,
-    )
-    .await?;
-    if !secrets.is_empty() {
+    // Each guest's environment is the settings its file carries, measured with its code, and the
+    // deployment's secrets for it, now that this release can have KMS decrypt them. A read or a
+    // check that fails stops the boot, as the key above would. Names only in the log: a value can
+    // be a credential.
+    let master_key = settings.master_key_config()?;
+    for guest in std::iter::once(&mut guest).chain(&mut others) {
+        let secrets = enclave_runtime::read_guest_secrets(
+            &master_key,
+            entropy.clone(),
+            &settings.guest_secrets,
+            guest,
+        )
+        .await?;
+        let names = |env: &[(String, String)]| {
+            let names: Vec<_> = env.iter().map(|(name, _)| name.as_str()).collect();
+            names.join(", ")
+        };
         tracing::info!(
-            names = %secrets.iter().map(|(n, _)| n.as_str()).collect::<Vec<_>>().join(", "),
-            "guest environment: the deployment's guest secrets"
+            guest_id = guest.id,
+            settings = %names(&guest.env),
+            secrets = %names(&secrets),
+            "guest environment"
         );
+        let settings = std::mem::take(&mut guest.env);
+        guest.env = enclave_runtime::env::with_secrets(settings, secrets)?;
     }
-    let env = enclave_runtime::env::with_secrets(env, secrets)?;
 
     /// Open the emulator's host to guests, but not the runtime's own services on it.
     ///
@@ -1116,6 +1128,14 @@ async fn run() -> Result<enclave_runtime::GuestOutcome> {
         }
     };
 
+    let key_value: Option<std::sync::Arc<dyn Table>> = match settings.kv_config() {
+        Some(config) => {
+            tracing::info!(table = %config.table, "guests may use the KV store");
+            Some(std::sync::Arc::new(DynamoTable::connect(&config).await?))
+        }
+        None => None,
+    };
+
     // Before the listener binds, so no request can produce guest output
     // before there is a task consuming it. Held for the server's
     // lifetime and drained explicitly below.
@@ -1123,10 +1143,10 @@ async fn run() -> Result<enclave_runtime::GuestOutcome> {
         enclave_runtime::FanOutSink::new(sinks),
     ));
 
-    let guest = GuestEnvironment::new(zfs, clock, entropy, &env, &[], guest_logs)?;
+    let environment = GuestEnvironment::new(zfs, clock, entropy, &guest.env, &[], guest_logs)?;
     let served = serve_component(
-        &component,
-        guest,
+        &guest.component,
+        environment,
         ServeConfig {
             notify,
             telemetry,
@@ -1137,6 +1157,8 @@ async fn run() -> Result<enclave_runtime::GuestOutcome> {
             attestation,
             tenancy,
             authentication,
+            guests: others,
+            key_value,
             ..ServeConfig::default()
         },
     )
@@ -1376,8 +1398,12 @@ mod tests {
             ("ENCLAVE_ACCOUNT_ID", "123456789012"),
             ("ENCLAVE_TASKS", "1"),
             ("ENCLAVE_METRICS", "1"),
+            ("ENCLAVE_KV", "1"),
         ]);
         assert_eq!(settings.roots_bucket(), "mm-vault-mutinynet-roots");
+        let kv = settings.kv_config().expect("the KV store is on");
+        assert_eq!(kv.table, "mm-vault-mutinynet-kv");
+        assert!(settings_from(&[]).kv_config().is_none());
         assert_eq!(
             settings.master_key_parameter(),
             "/mm-vault-mutinynet/master-key"

@@ -64,7 +64,7 @@ async fn the_same_passkey_registers_to_the_same_wallet() {
 async fn another_guest_is_refused_at_registration() {
     let h = harness("grpc").await;
     let mut pins = pins(&h);
-    pins.pcr16 = vec![0; 48];
+    pins.guests = vec![vec![0; 48]];
     let enclave = Enclave::new(&h.url(), &pins).unwrap();
     let err = enclave.register(&[0x42; 32]).await.unwrap_err();
     assert!(matches!(err, Error::Attestation(_)), "{err}");

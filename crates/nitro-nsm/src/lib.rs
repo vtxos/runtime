@@ -158,6 +158,10 @@ pub struct Pcr {
 /// `nitro_attestation::PCR_GUEST` is the verifier's copy of this number.
 pub const PCR_GUEST: u16 = 16;
 
+/// How many guests an enclave can carry: registers 16 to 31, one each, in the
+/// order of their hashes.
+pub const MAX_GUESTS: usize = 16;
+
 /// What a PCR holds before anything extends it: 48 zero bytes.
 pub const PCR_ZERO: [u8; 48] = [0u8; 48];
 

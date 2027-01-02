@@ -1,6 +1,7 @@
 //! What the runtime insists on before it lets KMS near its master secret: a key
 //! whose policy nobody can change, which releases the secret to this enclave's
-//! role and measurements and to nothing else.
+//! role and measurements and to nothing else. The measurements are every
+//! register of the release ([`Pair::registers`]): PCR0, and one for each guest.
 //!
 //! The enclave writes that policy itself ([`release_policy`]), in the
 //! `CreateKey` call that makes a release's key, so the key is never editable,
@@ -10,7 +11,7 @@
 //! ## Why the enclave checks
 //!
 //! The key policy is the whole security control ([`super::kms`]): KMS releases
-//! the secret only to an attestation whose PCR0 and PCR16 the policy names. But
+//! the secret only to an attestation whose registers the policy names. But
 //! a policy is only as good as its last edit. One that lets the account change
 //! it lets an administrator — or whoever holds their credentials — rewrite it to
 //! "let me decrypt", fetch the sealed copy from SSM and read the secret. So the
@@ -26,7 +27,7 @@
 //!   cannot reveal it, and a deployment must be able to end. Undoing a deletion
 //!   in its waiting period: KMS leaves a key whose deletion is cancelled
 //!   disabled, so cancelling takes `EnableKey` as well. `Decrypt` and
-//!   `GenerateDataKey` only to this enclave's role, on its PCR0 and PCR16. The
+//!   `GenerateDataKey` only to this enclave's role, on its registers. The
 //!   image is reproducible, so anyone can run it, measurements and all, in an
 //!   account of their own; the role is what keeps the secret to this
 //!   deployment. Anything else —
@@ -52,14 +53,16 @@
 //!
 //! ## What it costs
 //!
-//! A policy that can never change names one PCR0 and one PCR16 forever, so a new
-//! runtime or a new guest cannot open what an old release kept. It does not need
-//! to: each release's genesis creates its own key and mints its own secret, and
-//! is given its secrets afresh.
+//! A policy that can never change names one release forever, so a new runtime or a
+//! new guest cannot open what an old release kept. It does not need to: each
+//! release's genesis creates its own key and mints its own secret, and is given its
+//! secrets afresh.
 
 use anyhow::{bail, Context, Result};
 use aws_sdk_kms::types::{KeyManagerType, KeyMetadata, KeySpec, KeyUsageType, OriginType};
 use serde_json::{Map, Value};
+
+use crate::boot::Pair;
 
 /// Actions a policy may grant to anyone, unconditioned. None of them can change
 /// the policy, add a grant or see the secret.
@@ -78,9 +81,18 @@ const UNCONDITIONED: &[&str] = &[
 /// Actions that release the secret: only to this enclave's role, on its measurements.
 const RELEASING: &[&str] = &["kms:decrypt", "kms:generatedatakey"];
 
-const PCR0: &str = "kms:RecipientAttestation:PCR0";
-const PCR16: &str = "kms:RecipientAttestation:PCR16";
 const PRINCIPAL: &str = "aws:PrincipalArn";
+
+/// What a key policy says of each register of a release: the condition key KMS
+/// checks it under, and the value it must have.
+fn measurements(pair: &Pair) -> Vec<(String, String)> {
+    pair.registers()
+        .map(|(index, pcr)| {
+            let key = format!("kms:RecipientAttestation:PCR{index}");
+            (key, hex::encode(pcr))
+        })
+        .collect()
+}
 
 /// The policy a release's key is created with: the account may read it, delete it and undo a
 /// deletion in its waiting period (cancel, then enable: KMS leaves a cancelled key disabled), and
@@ -88,9 +100,13 @@ const PRINCIPAL: &str = "aws:PrincipalArn";
 ///
 /// The role is a condition on `"*"` rather than the principal itself: KMS stores a named role as
 /// its internal id, so a role deleted and made again under the same name would lose its key.
-pub fn release_policy(role: &str, pcr0: &[u8; 48], pcr16: &[u8; 48]) -> String {
+pub fn release_policy(role: &str, pair: &Pair) -> String {
     // `arn:aws:iam::<account>:role/<name>` → `arn:aws:iam::<account>:root`.
     let account = role.rsplit_once(':').map_or(role, |(account, _)| account);
+    let measurements: Map<String, Value> = measurements(pair)
+        .into_iter()
+        .map(|(key, value)| (key, Value::String(value)))
+        .collect();
     serde_json::json!({
         "Version": "2012-10-17",
         "Statement": [
@@ -123,10 +139,7 @@ pub fn release_policy(role: &str, pcr0: &[u8; 48], pcr16: &[u8; 48]) -> String {
                 "Resource": "*",
                 "Condition": {
                     "ArnEquals": { PRINCIPAL: role },
-                    "StringEqualsIgnoreCase": {
-                        PCR0: hex::encode(pcr0),
-                        PCR16: hex::encode(pcr16)
-                    }
+                    "StringEqualsIgnoreCase": measurements
                 }
             }
         ]
@@ -165,8 +178,8 @@ pub fn check_key(meta: &KeyMetadata) -> Result<()> {
 }
 
 /// The key's policy: nothing that could change it, and the secret for this
-/// enclave's `role`, `pcr0` and `pcr16` alone.
-pub fn check_policy(policy: &str, role: &str, pcr0: &[u8; 48], pcr16: &[u8; 48]) -> Result<()> {
+/// enclave's `role` and the registers in `pair` alone.
+pub fn check_policy(policy: &str, role: &str, pair: &Pair) -> Result<()> {
     let doc: Value = serde_json::from_str(policy).context("the key policy is not JSON")?;
     let doc = doc
         .as_object()
@@ -181,8 +194,10 @@ pub fn check_policy(policy: &str, role: &str, pcr0: &[u8; 48], pcr16: &[u8; 48])
         Some(one @ Value::Object(_)) => vec![one],
         _ => bail!("the key policy has no statements"),
     };
-    let (pcr0, pcr16) = (hex::encode(pcr0), hex::encode(pcr16));
-    let pins = [(PRINCIPAL, role), (PCR0, &pcr0), (PCR16, &pcr16)];
+    let measurements = measurements(pair);
+    let pins: Vec<(&str, &str)> = std::iter::once((PRINCIPAL, role))
+        .chain(measurements.iter().map(|(k, v)| (k.as_str(), v.as_str())))
+        .collect();
     for (i, statement) in statements.into_iter().enumerate() {
         let sid = statement.get("Sid").and_then(Value::as_str).unwrap_or("");
         check_statement(statement, &pins)
@@ -236,7 +251,7 @@ fn check_statement(statement: &Value, pins: &[(&str, &str)]) -> Result<()> {
     Ok(())
 }
 
-/// A releasing statement must pin the caller's role and both registers, to these values, with an
+/// A releasing statement must pin the caller's role and every register, to these values, with an
 /// exact operator. Any other condition beside them only narrows it further.
 fn pinned_to(condition: Option<&Value>, pins: &[(&str, &str)]) -> Result<()> {
     let condition = condition
@@ -308,17 +323,53 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    const P0: [u8; 48] = [0xa0; 48];
-    const P16: [u8; 48] = [0x16; 48];
+    const PCR0: &str = "kms:RecipientAttestation:PCR0";
+    const PCR16: &str = "kms:RecipientAttestation:PCR16";
+    const PCR17: &str = "kms:RecipientAttestation:PCR17";
     const ROLE: &str = "arn:aws:iam::111122223333:role/parent";
+
+    /// A release with one guest.
+    fn pair() -> Pair {
+        Pair {
+            pcr0: [0xa0; 48],
+            guests: vec![[0x16; 48]],
+        }
+    }
 
     /// What an enclave creates its key with. Statement 2 releases the secret.
     fn locked() -> Value {
-        serde_json::from_str(&release_policy(ROLE, &P0, &P16)).unwrap()
+        serde_json::from_str(&release_policy(ROLE, &pair())).unwrap()
     }
 
     fn check(policy: &Value) -> Result<()> {
-        check_policy(&policy.to_string(), ROLE, &P0, &P16)
+        check_policy(&policy.to_string(), ROLE, &pair())
+    }
+
+    /// Every guest is part of the release: with two, its key is released on
+    /// PCR17 too, and a key that leaves it out, or names another guest, is
+    /// refused. With one the policy says nothing of PCR17, as it always did.
+    #[test]
+    fn every_guest_is_pinned() {
+        let pair = Pair {
+            guests: vec![[0x16; 48], [0x17; 48]],
+            ..pair()
+        };
+        let check = |policy: &Value| check_policy(&policy.to_string(), ROLE, &pair);
+        let ours: Value = serde_json::from_str(&release_policy(ROLE, &pair)).unwrap();
+        let pins = &ours["Statement"][2]["Condition"]["StringEqualsIgnoreCase"];
+        assert_eq!(pins[PCR17], hex::encode([0x17; 48]));
+        assert_eq!(pins.as_object().unwrap().len(), 3);
+        check(&ours).unwrap();
+
+        let err = format!("{:#}", check(&locked()).unwrap_err());
+        assert!(err.contains(&format!("without pinning {PCR17}")), "{err}");
+        let mut other = ours.clone();
+        other["Statement"][2]["Condition"]["StringEqualsIgnoreCase"][PCR17] =
+            json!(hex::encode([0x18; 48]));
+        assert!(check(&other).is_err(), "another guest");
+
+        let alone = &locked()["Statement"][2]["Condition"]["StringEqualsIgnoreCase"];
+        assert_eq!(alone.as_object().unwrap().len(), 2, "{PCR0} and {PCR16}");
     }
 
     fn refused(policy: &Value, why: &str) {
@@ -335,10 +386,9 @@ mod tests {
         );
         // By another enclave, it is not.
         let err = check_policy(
-            &release_policy(ROLE, &P0, &P16),
+            &release_policy(ROLE, &pair()),
             "arn:aws:iam::444455556666:role/parent",
-            &P0,
-            &P16,
+            &pair(),
         )
         .unwrap_err();
         assert!(format!("{err:#}").contains("aws:PrincipalArn"), "{err:#}");
@@ -397,7 +447,7 @@ mod tests {
         // A list admits any one of its values.
         let mut policy = locked();
         policy["Statement"][2]["Condition"]["StringEqualsIgnoreCase"][PCR0] =
-            json!([hex::encode(P0), hex::encode([0x01; 48])]);
+            json!([hex::encode(pair().pcr0), hex::encode([0x01; 48])]);
         refused(&policy, "this enclave's is");
     }
 
@@ -483,7 +533,7 @@ mod tests {
             json!({ "kms:EncryptionContext:environment": "production" });
         // Upper-case hex, a single statement object, odd action case: all one policy.
         policy["Statement"][2]["Condition"]["StringEqualsIgnoreCase"][PCR0] =
-            json!(hex::encode(P0).to_uppercase());
+            json!(hex::encode(pair().pcr0).to_uppercase());
         policy["Statement"][2]["Action"] = json!(["KMS:Decrypt", "kms:generatedatakey"]);
         check(&policy).unwrap();
         check(&json!({ "Version": "2012-10-17", "Statement": locked()["Statement"][2] })).unwrap();
@@ -498,7 +548,7 @@ mod tests {
         let mut policy = locked();
         policy["Statement"][0]["Unknown"] = json!(1);
         refused(&policy, "\"Unknown\"");
-        assert!(check_policy("not json", ROLE, &P0, &P16).is_err());
+        assert!(check_policy("not json", ROLE, &pair()).is_err());
     }
 
     fn metadata() -> aws_sdk_kms::types::builders::KeyMetadataBuilder {
