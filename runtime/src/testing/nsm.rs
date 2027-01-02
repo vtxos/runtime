@@ -6,7 +6,6 @@
 //! from the request and signs it with a chain it mints.
 
 use anyhow::Result;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
 /// See [`super::PCR0`].
@@ -16,10 +15,6 @@ use super::PCR0;
 pub struct SigningNsm {
     chain: nitro_attestation::testing::TestChain,
     pcrs: Mutex<Vec<nitro_nsm::Pcr>>,
-    /// Counted, so successive draws differ. A device that returned the same
-    /// bytes every time would give every registration, challenge and token the
-    /// same id.
-    draws: AtomicU64,
 }
 
 impl SigningNsm {
@@ -42,7 +37,6 @@ impl SigningNsm {
                     })
                     .collect(),
             ),
-            draws: AtomicU64::new(0),
         })
     }
 
@@ -53,15 +47,9 @@ impl SigningNsm {
 }
 
 impl nitro_nsm::Nsm for SigningNsm {
+    /// Really random. A source that came round again would have challenges refused as already used.
     fn get_random(&self, buf: &mut [u8]) -> Result<()> {
-        let draw = self.draws.fetch_add(1, Ordering::SeqCst);
-        for (i, b) in buf.iter_mut().enumerate() {
-            *b = (i as u8)
-                .wrapping_mul(7)
-                .wrapping_add(3)
-                .wrapping_add(draw as u8);
-        }
-        Ok(())
+        crate::random::HostEntropy.get_random(buf)
     }
 
     fn attest(&self, request: &nitro_nsm::AttestationRequest) -> Result<Vec<u8>> {
