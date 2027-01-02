@@ -1,5 +1,5 @@
 window.BENCHMARK_DATA = {
-  "lastUpdate": 1797665494849,
+  "lastUpdate": 1798891764606,
   "repoUrl": "https://github.com/vtxos/runtime",
   "entries": {
     "Benchmark": [
@@ -827,6 +827,48 @@ window.BENCHMARK_DATA = {
             "name": "guest/dispatch/committing",
             "value": 1128928,
             "range": "± 54844",
+            "unit": "ns/iter"
+          }
+        ]
+      },
+      {
+        "commit": {
+          "author": {
+            "email": "14974487+aruokhai@users.noreply.github.com",
+            "name": "Joshua",
+            "username": "aruokhai"
+          },
+          "committer": {
+            "email": "14974487+aruokhai@users.noreply.github.com",
+            "name": "Joshua",
+            "username": "aruokhai"
+          },
+          "distinct": true,
+          "id": "2bda5d02359bbcf5638b981048e50b504e77a94a",
+          "message": "Merge branch 'feat/guests'\n\nSeveral guests in one enclave that call each other by id, and a KV store in\nDynamoDB with compare-and-swap.\n\nCo-Authored-By: Claude Opus 5.6 <noreply@anthropic.com>",
+          "timestamp": "2027-01-02T14:02:00+02:00",
+          "tree_id": "007ff991bfa116b0b25aa4f527fccf58fb9103cc",
+          "url": "https://github.com/vtxos/runtime/commit/2bda5d02359bbcf5638b981048e50b504e77a94a"
+        },
+        "date": 1798891763889,
+        "tool": "cargo",
+        "benches": [
+          {
+            "name": "guest/instantiate",
+            "value": 60557,
+            "range": "± 7232",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "guest/dispatch/trivial",
+            "value": 247423,
+            "range": "± 9560",
+            "unit": "ns/iter"
+          },
+          {
+            "name": "guest/dispatch/committing",
+            "value": 1094585,
+            "range": "± 39390",
             "unit": "ns/iter"
           }
         ]
