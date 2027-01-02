@@ -392,7 +392,7 @@ Every setting is baked into the image and measured into PCR0, so changing one me
 | `ENCLAVE_PUSH_APP_ID` | An AWS End User Messaging Push application, or empty for none |
 | `ENCLAVE_GUEST_LOGS` | Guest output to the deployment's log group as well as the console |
 | `ENCLAVE_TASKS` | Background tasks through the deployment's task resources; off, none |
-| `ENCLAVE_KV` | The [KV store](docs/GUESTS.md#the-kv-store) any guest can use, in the `<name>-kv` bucket; off, opening it is refused |
+| `ENCLAVE_KV` | The [KV store](docs/GUESTS.md#the-kv-store) any guest can use, in the `<name>-kv` DynamoDB table; off, opening it is refused |
 | `ENCLAVE_XRAY`, `ENCLAVE_METRICS` | Guest traces to X-Ray, and guest metrics to CloudWatch under the deployment's namespace |
 | `ENCLAVE_SELF_CHECK` | Report on the clock and entropy source and exit, for diagnosing a deployment |
 | `AWS_REGION` | The region |
@@ -436,7 +436,7 @@ cargo build --release -p enclave-runtime --features testing --bin wallet-client 
 |---|---|
 | `scripts/ci-check.sh` | Formatting, Clippy with warnings denied, workspace library tests, boot-origin tests, and the tests of the two crates shared with the client (`threshold`, `enclave-client`) |
 | `scripts/ci-guests.sh` | Builds the guests; tests tasks, dispatch, TLS binding, HTTP/2, gRPC, authentication, guests calling guests, the KV store and logging, and that a guest which signs links against the runtime |
-| `scripts/ci-storage.sh` | Real MinIO/S3: retention, remount, corruption, rollback and competing claims (needs Docker) |
+| `scripts/ci-storage.sh` | Real MinIO/S3: retention, remount, corruption, rollback and competing claims; background tasks and the KV store against LocalEmu (needs Docker) |
 | `scripts/ci-e2e.sh` | The stages above, then the full QEMU stack (needs KVM, Docker and Nix) |
 | `scripts/wit-drift.sh` | Vendored guest WIT matches [`wit/`](wit/) |
 | `scripts/ci-bench.sh` | Criterion storage and instance-cost benchmarks |
@@ -471,6 +471,7 @@ Reproducibility, and which inputs remain pinned AWS prebuilt artifacts, are cove
 |---|---|
 | Nitro validation | Real recipient key release, refusal of substituted measurements, AWS-root attestation, PTP and NSM availability, IMDSv2 networking and CloudWatch delivery need hardware evidence |
 | Notifications | The push path is exercised against a stub, not yet against the real service |
+| KV store | DynamoDB is exercised against LocalEmu and an in-memory stand-in, not yet against the real service |
 | Background tasks | DynamoDB, EventBridge Scheduler and SQS are exercised against LocalEmu and the emulator's in-memory stand-in, not yet against the real services |
 | Upgrades | Nothing is migrated: a tenant's data opens with the key its owner's share and the cosigner's derive at sign-in, on any release the app approves. Until the owner's next sign-in, a new release runs none of that tenant's background work |
 | Delivery | Tasks, notifications and logs each have their own retry and durability contract; none gives exactly-once side effects |

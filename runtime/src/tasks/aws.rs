@@ -42,24 +42,34 @@ pub struct TasksConfig {
 const RUN_TTL: Duration = Duration::from_secs(30 * 24 * 60 * 60);
 const INDEX: &str = "by-state";
 
-/// The three clients, built the way the guest log client is: the default credential chain, which
-/// resolves through gvproxy to the instance's role, and the region given to the chain as well as
-/// to the client.
+/// The default credential chain, which resolves through gvproxy to the instance's role.
+pub(crate) async fn credentials(
+    region: aws_config::Region,
+) -> aws_credential_types::provider::SharedCredentialsProvider {
+    aws_credential_types::provider::SharedCredentialsProvider::new(
+        aws_config::default_provider::credentials::DefaultCredentialsChain::builder()
+            .region(region)
+            .build()
+            .await,
+    )
+}
+
+/// Longer than SQS's 20-second long poll, which is the longest call there is.
+pub(crate) fn timeouts() -> aws_smithy_types::timeout::TimeoutConfig {
+    aws_smithy_types::timeout::TimeoutConfig::builder()
+        .operation_timeout(Duration::from_secs(30))
+        .connect_timeout(Duration::from_secs(5))
+        .build()
+}
+
+/// The three clients, built the way the guest log client is, with the region given to the
+/// credential chain as well as to the client.
 pub async fn connect(
     config: &TasksConfig,
 ) -> Result<(DynamoTable, EventBridgeSchedules, SqsDeliveries)> {
     let region = aws_config::Region::new(config.region.clone());
-    let credentials = aws_credential_types::provider::SharedCredentialsProvider::new(
-        aws_config::default_provider::credentials::DefaultCredentialsChain::builder()
-            .region(region.clone())
-            .build()
-            .await,
-    );
-    // Longer than SQS's 20-second long poll, which is the longest call here.
-    let timeouts = aws_smithy_types::timeout::TimeoutConfig::builder()
-        .operation_timeout(Duration::from_secs(30))
-        .connect_timeout(Duration::from_secs(5))
-        .build();
+    let credentials = credentials(region.clone()).await;
+    let timeouts = timeouts();
     let queue_arn = queue_arn(&config.queue_url, &config.region)?;
 
     let mut dynamo = aws_sdk_dynamodb::Config::builder()
@@ -114,7 +124,7 @@ fn queue_arn(url: &str, region: &str) -> Result<String> {
     }
 }
 
-fn aws_error(e: impl std::error::Error + Send + Sync + 'static) -> anyhow::Error {
+pub(crate) fn aws_error(e: impl std::error::Error + Send + Sync + 'static) -> anyhow::Error {
     anyhow!("{}", DisplayErrorContext(e))
 }
 
@@ -143,7 +153,7 @@ fn run_sk(id: &str, generation: [u8; 16], occurrence: u64) -> String {
     format!("{}{occurrence:020}", run_prefix(id, generation))
 }
 
-fn s(v: impl Into<String>) -> AttributeValue {
+pub(crate) fn s(v: impl Into<String>) -> AttributeValue {
     AttributeValue::S(v.into())
 }
 
@@ -151,7 +161,7 @@ fn n(v: u64) -> AttributeValue {
     AttributeValue::N(v.to_string())
 }
 
-fn b(v: &[u8]) -> AttributeValue {
+pub(crate) fn b(v: &[u8]) -> AttributeValue {
     AttributeValue::B(aws_smithy_types::Blob::new(v))
 }
 

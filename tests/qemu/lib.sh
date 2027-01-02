@@ -9,6 +9,7 @@
 #   host                                        QEMU enclave
 #   ────                                        ────────────
 #   MinIO :9000 ◀── gvproxy ──192.168.127.254──  anchors, boot records, the guest
+#   LocalEmu :4566 ◀── gvproxy ─192.168.127.254─  the KV store's table
 #   nbd-stub.py vsock:10809 ◀── NBD over vsock ── the ZFS pool, on dm-crypt
 #   gvproxy ◀── vsock-relay.py vsock:1024 ─────▶ gvforwarder → tap0 .2
 #           expose :8443 → 192.168.127.2:443 ──▶ rustls :443
@@ -21,7 +22,7 @@
 #   PREFIX        names the run: $WORK/$PREFIX, and every container and docker
 #                 label. Default `e2e`. It keeps two runs' files and containers
 #                 apart; it does not let them run at the same time, because
-#                 MinIO's :9000, the push stub's :9180 and the enclave's vsock CID
+#                 MinIO's :9000, LocalEmu's :4566, the push stub's :9180 and the enclave's vsock CID
 #                 are fixed — the last two by the image, which dials them.
 #   HTTPS_PORT    host port gvproxy forwards to the enclave's :443. Default 8443.
 #   GUEST_WASM    a component to serve instead of the one Nix builds. This is
@@ -94,7 +95,7 @@ LABEL="enclave-harness=$PREFIX"
 # the enclave does not look in, and the enclave would fail at boot with
 # "connecting to the roots bucket: not found".
 ROOTS_BUCKET=e2e-roots
-KV_BUCKET=e2e-kv
+KV_TABLE=e2e-kv
 
 say() { printf '\n== %s ==\n' "$*"; }
 
@@ -156,6 +157,11 @@ enclave_preflight_host() {
             && ! docker image inspect "$MINIO_IMAGE" >/dev/null 2>&1; then
             echo "loading the MinIO image from the bundle"
             docker load -i "$BUNDLE/images/minio.tar.gz" >/dev/null
+        fi
+        if [[ -n "${LOCALEMU_IMAGE:-}" && -f "$BUNDLE/images/localemu.tar.gz" ]] \
+            && ! docker image inspect "$LOCALEMU_IMAGE" >/dev/null 2>&1; then
+            echo "loading the LocalEmu image from the bundle"
+            docker load -i "$BUNDLE/images/localemu.tar.gz" >/dev/null
         fi
     fi
     # Packing only builds, so nothing it produces needs this machine to be able to run it.
@@ -422,6 +428,7 @@ enclave_start_store() {
             esac
             say "clearing the kept store"
             rm -rf "$STORE_DIR"
+            docker volume rm -f "$PREFIX-kv" >/dev/null
         fi
         mkdir -p "$STORE_DIR"
         # A stable name for this store, for clients that keep state per store:
@@ -436,10 +443,42 @@ enclave_start_store() {
     # until both copies had to agree with nothing making them agree.
     MINIO_LABEL="$LABEL" MINIO_BIND="$STORE_BIND" "$REPO/scripts/minio-up.sh" \
         "$PREFIX-minio" 9000 "$ROOTS_BUCKET" $data_dir
-    store "mc mb --ignore-existing m/$KV_BUCKET" \
-        || { echo "could not create $KV_BUCKET" >&2; exit 1; }
+    enclave_start_kv
     upload_guests "${STAGED[@]}"
-    echo "MinIO ready with $ROOTS_BUCKET and $KV_BUCKET, and in $ROOTS_BUCKET/guest: ${STAGED[*]}"
+    echo "MinIO ready with $ROOTS_BUCKET, and in $ROOTS_BUCKET/guest: ${STAGED[*]}"
+}
+
+# The KV store's table, in LocalEmu, which stands in for DynamoDB. On the loopback only: gvproxy
+# delivers the enclave's calls there. A kept store keeps it in a Docker volume, since LocalEmu
+# runs as root and would leave files in STORE_DIR that its owner cannot delete.
+enclave_start_kv() {
+    local image answer volume=()
+    image="$("$REPO/scripts/localemu-image.sh")"
+    [[ -z "$KEEP_STORE" ]] || volume=(-e PERSISTENCE=1 -v "$PREFIX-kv:/var/lib/localemu")
+    say "starting LocalEmu"
+    docker rm -f "$PREFIX-localemu" >/dev/null 2>&1 || true
+    docker run -d --rm --name "$PREFIX-localemu" --label "$LABEL" \
+        -p 127.0.0.1:4566:4566 "${volume[@]}" "$image" >/dev/null
+    for _ in $(seq 60); do
+        answer="$(curl -s http://127.0.0.1:4566/ \
+            -H 'content-type: application/x-amz-json-1.0' \
+            -H 'x-amz-target: DynamoDB_20120810.CreateTable' \
+            -H 'authorization: AWS4-HMAC-SHA256 Credential=test/20270101/us-east-1/dynamodb/aws4_request, SignedHeaders=host, Signature=0' \
+            -d '{"TableName":"'"$KV_TABLE"'","BillingMode":"PAY_PER_REQUEST",
+                 "AttributeDefinitions":[{"AttributeName":"pk","AttributeType":"S"},
+                                         {"AttributeName":"sk","AttributeType":"S"}],
+                 "KeySchema":[{"AttributeName":"pk","KeyType":"HASH"},
+                              {"AttributeName":"sk","KeyType":"RANGE"}]}' || true)"
+        # The second is a kept store's.
+        if [[ "$answer" == *TableDescription* || "$answer" == *ResourceInUseException* ]]; then
+            echo "LocalEmu ready with the table $KV_TABLE"
+            return
+        fi
+        sleep 1
+    done
+    echo "could not create the table $KV_TABLE: $answer" >&2
+    docker logs "$PREFIX-localemu" 2>&1 | tail -20 >&2
+    exit 1
 }
 
 # The guests the next boot finds: these staged files, and no others. Every
@@ -829,13 +868,13 @@ enclave_pack() {
     # bundle then runs from its own copy of tests/qemu: lib.sh's REPO is the bundle, and
     # nothing has to be checked out beside it.
     git -C "$REPO" ls-files -z tests/qemu scripts/lib.sh scripts/minio-up.sh \
-        scripts/minio-image.sh scripts/wasi-sdk.sh wit \
+        scripts/minio-image.sh scripts/localemu-image.sh scripts/wasi-sdk.sh wit \
         | (cd "$REPO" && xargs -0 cp --parents -t "$PACK_DIR")
 
     # The container images, so a host needs to build none. The QEMU image is retagged by content
     # so two bundles from two builds never claim one tag; MinIO keeps the release tag its script
     # looks for.
-    local qemu_id qemu_tag minio_image
+    local qemu_id qemu_tag minio_image localemu_image
     qemu_id="$(docker image inspect -f '{{.Id}}' "$IMAGE")"
     qemu_tag="enclave-qemu-nitro:${qemu_id:7:12}"
     docker tag "$IMAGE" "$qemu_tag"
@@ -844,6 +883,9 @@ enclave_pack() {
     minio_image="$("$REPO/scripts/minio-image.sh")"
     say "saving $minio_image"
     docker save "$minio_image" | gzip -1 > "$PACK_DIR/images/minio.tar.gz"
+    localemu_image="$("$REPO/scripts/localemu-image.sh")"
+    say "saving $localemu_image"
+    docker save "$localemu_image" | gzip -1 > "$PACK_DIR/images/localemu.tar.gz"
 
     {
         printf 'PUSH_APP_ID=%q\n' "$PUSH_APP_ID"
@@ -852,6 +894,7 @@ enclave_pack() {
         # sets its defaults, and exported for the MinIO scripts, which are child processes.
         printf ': "${QEMU_IMAGE:=%q}"\n' "$qemu_tag"
         printf 'export MINIO_IMAGE="${MINIO_IMAGE:-%q}"\n' "$minio_image"
+        printf 'LOCALEMU_IMAGE=%q\n' "$localemu_image"
     } > "$PACK_DIR/image.env"
     echo "PCR0  $EXPECTED_PCR0"
     du -sh "$PACK_DIR" | cut -f1 | sed 's/^/size  /'

@@ -15,8 +15,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime};
 
 use enclave_runtime::env::with_settings_section;
-use enclave_runtime::keyvalue::{KeyValue, KeyValueContext};
-use enclave_runtime::store::backend::memory::MemoryBackend;
+use enclave_runtime::keyvalue::memory::MemoryTable;
+use enclave_runtime::keyvalue::{KeyValue, KeyValueContext, Table};
 use enclave_runtime::testing::{Credential, Enclave, EnclaveBuilder, OPERATOR_MASTER};
 use enclave_runtime::{Guest, OperatorMaster, GUEST_ID_SETTING};
 use futures::future::join_all;
@@ -39,30 +39,30 @@ fn notes(id: &str, settings: &[(&str, &str)]) -> Guest {
     Guest::new(with_settings_section(&built("notes"), &settings)).unwrap()
 }
 
-/// An enclave with the guest `notes` beside the one users reach, and the bucket of its KV store.
-fn with_notes() -> (EnclaveBuilder, MemoryBackend) {
-    let bucket = MemoryBackend::new();
+/// An enclave with the guest `notes` beside the one users reach, and the table of its KV store.
+fn with_notes() -> (EnclaveBuilder, MemoryTable) {
+    let table = MemoryTable::new();
     let builder = Enclave::builder(built("http"))
         .guest(notes("notes", &[]))
-        .key_value(Arc::new(bucket.clone()));
-    (builder, bucket)
+        .key_value(Arc::new(table.clone()));
+    (builder, table)
 }
 
 /// What the guest `notes` keeps, read the way another release would read it.
-fn kept(bucket: &MemoryBackend) -> KeyValueContext {
+fn kept(table: &MemoryTable) -> KeyValueContext {
     let master = Arc::new(OperatorMaster::fixed(OPERATOR_MASTER));
-    KeyValue::new(Arc::new(bucket.clone()), master).guest("notes")
+    KeyValue::new(Arc::new(table.clone()), master).guest("notes")
 }
 
-async fn ticks(bucket: &MemoryBackend) -> usize {
-    let ticks = kept(bucket).get("ticks").await.unwrap();
+async fn ticks(table: &MemoryTable) -> usize {
+    let ticks = kept(table).get("ticks").await.unwrap();
     ticks.unwrap_or_default().len()
 }
 
 /// Wait for `n` more ticks than there have been, and say how long that took.
-async fn more_ticks(bucket: &MemoryBackend, n: usize) -> Duration {
-    let (from, started) = (ticks(bucket).await, Instant::now());
-    while ticks(bucket).await < from + n {
+async fn more_ticks(table: &MemoryTable, n: usize) -> Duration {
+    let (from, started) = (ticks(table).await, Instant::now());
+    while ticks(table).await < from + n {
         assert!(
             started.elapsed() < Duration::from_secs(10),
             "the ticks stopped"
@@ -146,7 +146,7 @@ async fn attestation(enclave: &Enclave) -> Vec<u8> {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs examples/guest-http and examples/guest-notes built for wasm32-wasip2"]
 async fn a_call_is_made_for_the_user_who_signed_in() {
-    let (builder, bucket) = with_notes();
+    let (builder, table) = with_notes();
     let enclave = builder.start().await.unwrap();
     let (alice, bob) = (
         enclave.enrol().await.unwrap(),
@@ -163,6 +163,10 @@ async fn a_call_is_made_for_the_user_who_signed_in() {
     assert_eq!(read, (200, "a secret\nanother\n".into()));
     assert_eq!(call(&enclave, &bob, "read", "").await.1, "bob's\n");
 
+    // A guest replaces only what it has read.
+    let raced = call(&enclave, &alice, "race", "").await;
+    assert_eq!(raced, (200, "first, then second".into()));
+
     // Nobody reaches a guest through another without signing in.
     let (status, _, _) = enclave
         .request("POST", "/call/notes/read", &[], "")
@@ -175,7 +179,7 @@ async fn a_call_is_made_for_the_user_who_signed_in() {
     enclave.stop().await;
     let next = Enclave::builder(built("http"))
         .guest(notes("notes", &[("V", "2")]))
-        .key_value(Arc::new(bucket.clone()))
+        .key_value(Arc::new(table.clone()))
         .start()
         .await
         .unwrap();
@@ -183,7 +187,7 @@ async fn a_call_is_made_for_the_user_who_signed_in() {
         .guests()
         .contains(&guest_pcr(&notes("notes", &[]).component)));
     let key = format!("notes/{}", alice.tenant());
-    let found = kept(&bucket).get(&key).await.unwrap().unwrap();
+    let found = kept(&table).get(&key).await.unwrap().unwrap();
     assert_eq!(found, b"a secret\nanother\n");
 }
 
@@ -191,7 +195,7 @@ async fn a_call_is_made_for_the_user_who_signed_in() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs examples/guest-http and examples/guest-notes built for wasm32-wasip2"]
 async fn a_guest_that_is_called_can_call() {
-    let (builder, bucket) = with_notes();
+    let (builder, table) = with_notes();
     let every = Duration::from_millis(50);
     let builder = builder.guest(notes("archive", &[])).tick_every(every);
     let enclave = builder.start().await.unwrap();
@@ -214,8 +218,8 @@ async fn a_guest_that_is_called_can_call() {
     assert!(why.contains("notes is busy"), "{why}");
 
     call(&enclave, &alice, "next-tick", "call").await;
-    more_ticks(&bucket, 2).await;
-    let called = kept(&bucket).get("called").await.unwrap().unwrap();
+    more_ticks(&table, 2).await;
+    let called = kept(&table).get("called").await.unwrap().unwrap();
     let called = String::from_utf8(called).unwrap();
     assert!(called.contains("Refused"), "{called}");
     assert!(called.contains("signed-in user"), "{called}");
@@ -260,7 +264,7 @@ async fn a_guest_has_only_what_is_its_own() {
     let http = [(GUEST_ID_SETTING, "http"), ("MAIN", "1")];
     let enclave = Enclave::builder(with_settings_section(&built("http"), &http))
         .guest(guest)
-        .key_value(Arc::new(MemoryBackend::new()))
+        .key_value(Arc::new(MemoryTable::new()))
         .start()
         .await
         .unwrap();
@@ -283,7 +287,7 @@ async fn a_guest_has_only_what_is_its_own() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs examples/guest-http and examples/guest-notes built for wasm32-wasip2"]
 async fn any_guest_can_use_the_key_value_store() {
-    let (builder, bucket) = with_notes();
+    let (builder, table) = with_notes();
     let enclave = builder.start().await.unwrap();
     let (alice, bob) = (
         enclave.enrol().await.unwrap(),
@@ -307,12 +311,12 @@ async fn any_guest_can_use_the_key_value_store() {
     assert_eq!(kv(&alice, "GET", "", "").await.1, "colour");
 
     // The host sees which keys there are. What it changes, the guest does not get.
-    let theirs = |who: &Credential| format!("user/{}/{}", who.tenant(), hex::encode("colour"));
-    assert!(bucket.keys().contains(&theirs(&alice)));
-    use enclave_runtime::store::backend::{Backend, PutBlobInput};
-    let body = bucket.get_blob(&theirs(&bob), None).await.unwrap().body;
-    let moved = PutBlobInput::new(theirs(&alice), body);
-    bucket.put_blob(moved).await.unwrap();
+    let user = |who: &Credential| format!("user/{}/", who.tenant());
+    let (alice_s, colour) = (user(&alice), hex::encode("colour"));
+    let listed = table.list(&alice_s, None).await.unwrap();
+    assert_eq!(listed, (vec![colour.clone()], false));
+    let moved = table.get(&user(&bob), &colour).await.unwrap().unwrap();
+    table.overwrite(&alice_s, &colour, moved);
     let (status, why) = kv(&alice, "GET", "colour", "").await;
     assert_eq!(status, 502);
     assert!(why.contains("not what was written"), "{why}");
@@ -333,27 +337,27 @@ async fn any_guest_can_use_the_key_value_store() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs examples/guest-http and examples/guest-notes built for wasm32-wasip2"]
 async fn a_guest_ticks_with_nobody_signed_in() {
-    let (builder, bucket) = with_notes();
+    let (builder, table) = with_notes();
     let _once = builder.start().await.unwrap();
-    more_ticks(&bucket, usize::from(ticks(&bucket).await == 0)).await;
-    assert_eq!(ticks(&bucket).await, 1, "then a minute goes by");
+    more_ticks(&table, usize::from(ticks(&table).await == 0)).await;
+    assert_eq!(ticks(&table).await, 1, "then a minute goes by");
 
-    let (builder, bucket) = with_notes();
+    let (builder, table) = with_notes();
     let every = Duration::from_millis(50);
     let enclave = builder.tick_every(every).start().await.unwrap();
-    more_ticks(&bucket, 3).await;
+    more_ticks(&table, 3).await;
     for failure in ["fail", "trap"] {
-        kept(&bucket)
+        kept(&table)
             .set("next-tick", failure.as_bytes())
             .await
             .unwrap();
-        more_ticks(&bucket, 3).await;
+        more_ticks(&table, 3).await;
     }
     enclave.stop().await;
-    let stopped = ticks(&bucket).await;
+    let stopped = ticks(&table).await;
     tokio::time::sleep(every * 6).await;
     assert!(
-        ticks(&bucket).await <= stopped + 1,
+        ticks(&table).await <= stopped + 1,
         "a stopped enclave ticks no more"
     );
 }
@@ -362,7 +366,7 @@ async fn a_guest_ticks_with_nobody_signed_in() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs examples/guest-http and examples/guest-notes built for wasm32-wasip2"]
 async fn busy_users_do_not_hold_up_the_ticks() {
-    let (builder, bucket) = with_notes();
+    let (builder, table) = with_notes();
     let every = Duration::from_millis(50);
     let enclave = builder.tick_every(every).start().await.unwrap();
     let users = join_all((0..8).map(|_| enclave.enrol())).await;
@@ -376,7 +380,7 @@ async fn busy_users_do_not_hold_up_the_ticks() {
     );
     let ticking = async {
         tokio::time::sleep(Duration::from_secs(1)).await;
-        more_ticks(&bucket, 5).await
+        more_ticks(&table, 5).await
     };
     tokio::select! {
         _ = parked => panic!("they were to be parked for longer"),
@@ -385,7 +389,7 @@ async fn busy_users_do_not_hold_up_the_ticks() {
     enclave.stop().await;
 
     // Calling: each one again as soon as it is answered, so there is always a queue.
-    let (builder, bucket) = with_notes();
+    let (builder, table) = with_notes();
     let enclave = builder.tick_every(every).start().await.unwrap();
     let users = join_all((0..8).map(|_| enclave.enrol())).await;
     let users: Vec<Credential> = users.into_iter().map(Result::unwrap).collect();
@@ -396,7 +400,7 @@ async fn busy_users_do_not_hold_up_the_ticks() {
     }));
     tokio::select! {
         _ = calling => unreachable!("they never stop"),
-        took = more_ticks(&bucket, 5) => assert!(took < Duration::from_secs(5), "{took:?}"),
+        took = more_ticks(&table, 5) => assert!(took < Duration::from_secs(5), "{took:?}"),
     }
 }
 
@@ -421,16 +425,16 @@ async fn a_guest_has_one_run_at_a_time() {
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 #[ignore = "needs examples/guest-http and examples/guest-notes built for wasm32-wasip2"]
 async fn a_run_goes_on_when_its_caller_has_gone() {
-    let (builder, bucket) = with_notes();
+    let (builder, table) = with_notes();
     let timeout = Duration::from_secs(1);
     let enclave = builder.request_timeout(timeout).start().await.unwrap();
     let alice = enclave.enrol().await.unwrap();
     let cut_off = enclave.signed(&alice, "POST", "/call/notes/sleep", "2500");
     let answer = cut_off.await;
     assert!(!matches!(answer, Ok((200, _))), "{answer:?}");
-    assert_eq!(kept(&bucket).get("slept").await.unwrap(), None);
+    assert_eq!(kept(&table).get("slept").await.unwrap(), None);
     tokio::time::sleep(Duration::from_millis(2500)).await;
-    assert_eq!(kept(&bucket).get("slept").await.unwrap().unwrap(), b"2500");
+    assert_eq!(kept(&table).get("slept").await.unwrap().unwrap(), b"2500");
 }
 
 /// A guest that neither users nor guests could reach stops the boot, and so does one that cannot

@@ -92,10 +92,10 @@ pub struct ServeConfig {
     pub guests: Vec<crate::guest::Guest>,
     /// How often each of those has its `tick`.
     pub tick_every: Duration,
-    /// The bucket behind `wasi:keyvalue`, for every guest. `None` refuses to
+    /// The table behind `wasi:keyvalue`, for every guest. `None` refuses to
     /// open it. It requires authentication too: values are sealed from the
     /// operator master. See [`crate::keyvalue`].
-    pub key_value: Option<Arc<dyn crate::store::backend::Backend>>,
+    pub key_value: Option<Arc<dyn crate::keyvalue::Table>>,
 }
 
 impl Default for ServeConfig {
@@ -2014,12 +2014,12 @@ pub async fn serve_component(
         handle = handle.with_notify(notifier)?;
     }
 
-    if let Some(bucket) = config.key_value.take() {
+    if let Some(table) = config.key_value.take() {
         let (auth, _) = config.authentication.as_ref().context(
             "the KV store requires authentication: its values are sealed from the operator master",
         )?;
         let master = auth.keys().master().clone();
-        handle.key_value = Some(crate::keyvalue::KeyValue::new(bucket, master));
+        handle.key_value = Some(crate::keyvalue::KeyValue::new(table, master));
     }
     if !config.guests.is_empty() {
         anyhow::ensure!(

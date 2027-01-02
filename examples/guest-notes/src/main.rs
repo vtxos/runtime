@@ -6,7 +6,8 @@
 //! - it takes `user` from the runtime and never from the message, so nobody writes in anybody
 //!   else's notes;
 //! - it reads, changes and writes back without a lock, because the runtime has one run of it at a
-//!   time.
+//!   time. It swaps the notes for the changed ones instead of setting them, which also keeps out a
+//!   write of an earlier run that arrives late.
 //!
 //! Its guest id is a setting in its file, as any guest's is: `AEGIRA_GUEST_ID=notes`.
 //!
@@ -16,6 +17,7 @@
 use std::time::Duration;
 
 use enclave_wit::callee::enclave::calls::caller;
+use enclave_wit::callee::wasi::keyvalue::atomics::{swap, Cas, CasError};
 use enclave_wit::callee::wasi::keyvalue::store::{self, Bucket};
 use enclave_wit::callee::Guest;
 
@@ -41,11 +43,26 @@ impl Guest for Notebook {
         let notes = format!("notes/{user}");
         match method.as_str() {
             "write" => {
-                let all = [read(&notes), request, b"\n".to_vec()].concat();
-                write(&notes, &all);
+                let cas = Cas::new(&bucket(), &notes).expect("reading");
+                let before = cas.current().expect("reading").unwrap_or_default();
+                let all = [before, request, b"\n".to_vec()].concat();
+                swap(cas, &all).expect("writing");
                 Ok(all)
             }
             "read" => Ok(read(&notes)),
+
+            // Two that read the same: the first to write wins, and the other gets to see it.
+            "race" => {
+                let compare = || Cas::new(&bucket(), "race").expect("reading");
+                let (first, second) = (compare(), compare());
+                swap(first, b"first").expect("writing");
+                let Err(CasError::CasFailed(now)) = swap(second, b"second") else {
+                    return Err("the second replaced what it had not read".into());
+                };
+                let seen = now.current().expect("reading").unwrap_or_default();
+                swap(now, &[&seen, &b", then second"[..]].concat()).expect("writing");
+                Ok(read("race"))
+            }
 
             "whoami" => Ok(user.into_bytes()),
             "echo" => Ok(request),

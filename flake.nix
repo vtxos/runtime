@@ -386,8 +386,8 @@
           ENCLAVE_TASKS = lib.boolToString (deployment.tasks or false);
 
           # The KV store any guest can use (runtime/src/keyvalue.rs), in the
-          # `<name>-kv` bucket the deployment makes, under the instance role's
-          # grant to it.
+          # `<name>-kv` DynamoDB table the deployment makes, under the instance
+          # role's grant to it.
           ENCLAVE_KV = lib.boolToString (deployment.kv or false);
 
           # Registration is open: anyone who can reach the port may create a
@@ -475,6 +475,8 @@
           # application replaces it below.
           ENCLAVE_ENDPOINT = "http://192.168.127.254:9000";
           ENCLAVE_FORCE_PATH_STYLE = "1";
+          # The KV store's table, in LocalEmu on the host.
+          ENCLAVE_KV_ENDPOINT = "http://192.168.127.254:4566";
           ENCLAVE_MASTER_KEY = "00000000000000000000000000000000000000000000000000000000000000ab";
           AWS_ACCESS_KEY_ID = "minioadmin";
           AWS_SECRET_ACCESS_KEY = "minioadmin";

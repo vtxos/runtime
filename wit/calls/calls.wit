@@ -31,6 +31,7 @@ world callee {
     import caller;
     /// Where it keeps its data: `open("default")`. Nobody else's keys are in there.
     import wasi:keyvalue/store@0.2.0-draft2;
+    import wasi:keyvalue/atomics@0.2.0-draft2;
     include enclave:telemetry/observed@0.1.0;
 
     /// Answer one call. `user` is the runtime's word for whose it is: 32 hex digits, the same for

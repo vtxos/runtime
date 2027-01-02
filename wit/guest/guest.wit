@@ -24,6 +24,7 @@ world guest {
 
     // Data that is not sensitive, kept outside the tenant's disk: `open("default")`.
     import wasi:keyvalue/store@0.2.0-draft2;
+    import wasi:keyvalue/atomics@0.2.0-draft2;
 
     // Spans and metrics, attributed by the runtime to the tenant this invocation runs for.
     include enclave:telemetry/observed@0.1.0;

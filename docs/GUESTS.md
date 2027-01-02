@@ -99,9 +99,13 @@ The parent cannot delete or delay a tick, as it can a [background task](BACKGROU
 
 ## The KV store
 
-`wasi:keyvalue/store` ([WIT](../wit/keyvalue/store.wit)), for any guest: `open("default")`, then `get`, `set`, `delete`, `exists` and `list-keys`. A `set` that returned is stored. `ENCLAVE_KV` turns it on; without it, `open` is refused.
+`wasi:keyvalue/store` ([WIT](../wit/keyvalue/store.wit)), for any guest: `open("default")`, then `get`, `set`, `delete`, `exists` and `list-keys`, and `swap` of [`wasi:keyvalue/atomics`](../wit/keyvalue/atomic.wit). A `set` or `swap` that returned is stored. `ENCLAVE_KV` turns it on; without it, `open` is refused.
 
-It needs no signed-in user and has no fixed size, and the next release opens what the last one wrote. It is for data that is not sensitive. Against the parent, which runs the bucket:
+It is kept in DynamoDB. It needs no signed-in user and has no fixed size, and the next release opens what the last one wrote. A key is at most 255 bytes and a value 384 KiB.
+
+With `set` and `delete`, the last one wins. To change what it read, a guest uses compare-and-swap: `Cas::new` reads the value, and `swap` replaces it only if it is still there. If not, nothing is stored, and the guest gets the newer value to decide anew. That also stops a write of an earlier run that arrives late.
+
+The store is for data that is not sensitive. Against the parent, which has the same access to the table:
 
 | The parent can | The parent cannot |
 |---|---|
@@ -129,7 +133,7 @@ For a deployment with one guest, nothing changes. With more:
 
    What an added guest could do is little: clients refuse the enclave, no approved guest calls it, and it reaches nobody else's data. This has not been tried against the real KMS.
 4. **Pin every guest in the clients.**
-5. **With `ENCLAVE_KV`, make the `<name>-kv` bucket**, a plain one, and let the instance role read, write, delete and list it.
+5. **With `ENCLAVE_KV`, make the `<name>-kv` DynamoDB table**, with the string `pk` as its partition key and the string `sk` as its sort key, and allow the instance role `dynamodb:GetItem`, `PutItem`, `DeleteItem` and `Query` on it. The enclave does not start without it.
 
 ## Limits
 

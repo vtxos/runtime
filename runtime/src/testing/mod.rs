@@ -55,7 +55,7 @@ use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
 use crate::auth::client::{Client, Registering};
 use crate::guest::Guest;
-use crate::store::backend::Backend;
+use crate::keyvalue::Table;
 
 mod cosign;
 mod nsm;
@@ -108,7 +108,7 @@ pub struct EnclaveBuilder {
     telemetry: crate::telemetry::Telemetry,
     guests: Vec<Guest>,
     tick_every: Option<Duration>,
-    key_value: Option<Arc<dyn Backend>>,
+    key_value: Option<Arc<dyn Table>>,
     request_timeout: Duration,
 }
 
@@ -150,10 +150,10 @@ impl EnclaveBuilder {
         self
     }
 
-    /// Keep what guests put in the KV store in `bucket`. Another enclave started on the same one
+    /// Keep what guests put in the KV store in `table`. Another enclave started on the same one
     /// reads it, as the next release would: the harness's operator master is always the same.
-    pub fn key_value(mut self, bucket: Arc<dyn Backend>) -> Self {
-        self.key_value = Some(bucket);
+    pub fn key_value(mut self, table: Arc<dyn Table>) -> Self {
+        self.key_value = Some(table);
         self
     }
 

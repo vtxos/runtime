@@ -19,9 +19,9 @@
   #
   #   <name>-roots                    the Object-Locked roots bucket, made
   #                                   before the deployment and kept after it
-  #   <name>-kv                       the KV store's bucket, with `kv`: a plain
-  #                                   one the role may read, write, delete from
-  #                                   and list
+  #   <name>-kv                       the KV store's DynamoDB table, with `kv`:
+  #                                   keyed by the strings `pk` and `sk`, which
+  #                                   the role may get, put, delete and query
   #   KMS keys tagged enclave-name    each release's key, which the enclave
   #                                   creates at its first boot; the role may
   #                                   create keys with that tag
@@ -102,10 +102,10 @@
   # background tasks, and a testing one (the e2e's) holds them in memory.
   tasks = false;
 
-  # `wasi:keyvalue` for any guest, in the `<name>-kv` bucket. Values are
+  # `wasi:keyvalue` for any guest, in the `<name>-kv` table. Values are
   # encrypted here, so the host reads none, but it can delete one or put an
   # older one back: keep what that would hurt in a guest's files. Off unless a
-  # deployment says so; the e2e's bucket is made by `tests/qemu/lib.sh`.
+  # deployment says so; the e2e's table is made by `tests/qemu/lib.sh`.
   kv = true;
 
   # The AWS End User Messaging Push application wake signals go through, or ""

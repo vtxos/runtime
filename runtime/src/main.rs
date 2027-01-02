@@ -28,6 +28,8 @@ use std::path::{Path, PathBuf};
 use std::time::Duration;
 
 use anyhow::{Context as _, Result};
+use enclave_runtime::keyvalue::dynamo::{DynamoTable, TableConfig};
+use enclave_runtime::keyvalue::Table;
 use enclave_runtime::{
     open_clock, open_entropy, parse_bool_flag, serve_component, ClockSource, GuestEnvironment,
     MasterKeySourceKind, MountConfig, NetworkConfig, NetworkMode, RandomSource, ServeConfig,
@@ -293,8 +295,8 @@ struct Settings {
     /// here to set, or to leak from a published image.
     push_app_id: Option<String>,
 
-    /// `wasi:keyvalue` for every guest, kept in the `<name>-kv` bucket, which the deployment
-    /// creates. See [`enclave_runtime::keyvalue`].
+    /// `wasi:keyvalue` for every guest, kept in the `<name>-kv` table in DynamoDB, which the
+    /// deployment creates. See [`enclave_runtime::keyvalue`].
     kv: bool,
 
     /// Guest output to CloudWatch as well as the console: the `guest` stream of the
@@ -377,6 +379,9 @@ struct Testing {
     /// An `http://` endpoint hands task metadata to whatever is listening, in clear.
     task_endpoint: Option<String>,
 
+    /// Point the KV store's DynamoDB client somewhere else: the emulator's stand-in for it.
+    kv_endpoint: Option<String>,
+
     /// Point the push client at a stub: an `http://` endpoint hands wake signals to
     /// whatever is listening, and requests to it are signed with a placeholder
     /// rather than the instance's role.
@@ -422,6 +427,7 @@ impl Testing {
             xray_endpoint: None,
             metrics_endpoint: None,
             task_endpoint: None,
+            kv_endpoint: None,
             push_endpoint: None,
             cosign_attestations: false,
         }
@@ -445,6 +451,7 @@ impl Testing {
         read!(env, xray_endpoint: optional());
         read!(env, metrics_endpoint: optional());
         read!(env, task_endpoint: optional());
+        read!(env, kv_endpoint: optional());
         read!(env, push_endpoint: optional());
         read!(env, cosign_attestations: flag());
         Ok(Testing {
@@ -463,6 +470,7 @@ impl Testing {
             xray_endpoint,
             metrics_endpoint,
             task_endpoint,
+            kv_endpoint,
             push_endpoint,
             cosign_attestations,
         })
@@ -533,15 +541,13 @@ impl Settings {
         format!("{}-roots", self.name)
     }
 
-    /// Where the KV store is, in a bucket apart from the roots: nothing in it is Object-Locked.
-    fn kv_config(&self) -> Result<Option<MountConfig>> {
-        if !self.kv {
-            return Ok(None);
-        }
-        Ok(Some(MountConfig {
-            roots_bucket: format!("{}-kv", self.name),
-            ..self.mount_config()?
-        }))
+    /// Where the KV store is.
+    fn kv_config(&self) -> Option<TableConfig> {
+        self.kv.then(|| TableConfig {
+            table: format!("{}-kv", self.name),
+            region: self.region.clone(),
+            endpoint: self.testing.kv_endpoint.clone(),
+        })
     }
 
     /// The base of the SSM parameters holding each release's KMS ciphertext,
@@ -1122,10 +1128,10 @@ async fn run() -> Result<enclave_runtime::GuestOutcome> {
         }
     };
 
-    let key_value = match settings.kv_config()? {
+    let key_value: Option<std::sync::Arc<dyn Table>> = match settings.kv_config() {
         Some(config) => {
-            tracing::info!(bucket = %config.roots_bucket, "guests may use the KV store");
-            Some(enclave_runtime::connect(&config).await?)
+            tracing::info!(table = %config.table, "guests may use the KV store");
+            Some(std::sync::Arc::new(DynamoTable::connect(&config).await?))
         }
         None => None,
     };
@@ -1395,9 +1401,9 @@ mod tests {
             ("ENCLAVE_KV", "1"),
         ]);
         assert_eq!(settings.roots_bucket(), "mm-vault-mutinynet-roots");
-        let kv = settings.kv_config().unwrap().expect("the KV store is on");
-        assert_eq!(kv.roots_bucket, "mm-vault-mutinynet-kv");
-        assert!(settings_from(&[]).kv_config().unwrap().is_none());
+        let kv = settings.kv_config().expect("the KV store is on");
+        assert_eq!(kv.table, "mm-vault-mutinynet-kv");
+        assert!(settings_from(&[]).kv_config().is_none());
         assert_eq!(
             settings.master_key_parameter(),
             "/mm-vault-mutinynet/master-key"
